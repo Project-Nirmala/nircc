@@ -1,0 +1,136 @@
+#ifndef CC_H
+#define CC_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <ctype.h>
+
+enum tok_kind {
+	T_EOF, T_NUM, T_IDENT, T_STR,
+	T_KW_INT, T_KW_CHAR, T_KW_LONG, T_KW_VOID, T_KW_STRUCT, T_KW_UNION,
+	T_KW_ENUM, T_KW_TYPEDEF, T_KW_STATIC, T_KW_EXTERN, T_KW_CONST,
+	T_KW_IF, T_KW_ELSE, T_KW_WHILE, T_KW_FOR, T_KW_DO, T_KW_BREAK,
+	T_KW_CONTINUE, T_KW_RETURN, T_KW_SWITCH, T_KW_CASE, T_KW_DEFAULT,
+	T_KW_GOTO, T_KW_SIZEOF,
+	T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_LBRACKET, T_RBRACKET,
+	T_SEMI, T_COMMA, T_QUESTION, T_COLON, T_DOT, T_ARROW, T_ELLIPSIS,
+	T_ASSIGN, T_ADDASSIGN, T_SUBASSIGN, T_MULASSIGN, T_DIVASSIGN,
+	T_MODASSIGN, T_ANDASSIGN, T_ORASSIGN, T_XORASSIGN, T_SHLASSIGN,
+	T_SHRASSIGN,
+	T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_AMP, T_PIPE, T_CARET,
+	T_TILDE, T_BANG, T_SHL, T_SHR,
+	T_LT, T_GT, T_LE, T_GE, T_EQ, T_NE, T_ANDAND, T_OROR, T_INC, T_DEC
+};
+
+struct token {
+	enum tok_kind kind;
+	long ival;
+	char *text;
+	int len;
+	int line;
+};
+
+enum type_kind {
+	TY_VOID, TY_CHAR, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT
+};
+
+struct member {
+	char *name;
+	struct type *ty;
+	int offset;
+	struct member *next;
+};
+
+struct type {
+	enum type_kind kind;
+	int size;
+	int align;
+	int is_union;
+	long len;
+	struct type *base;
+	struct member *members;
+};
+
+enum node_kind {
+	N_NUM, N_STR, N_VAR, N_GVAR, N_NEG, N_NOT, N_BNOT, N_BINOP, N_AND,
+	N_OR, N_ASSIGN, N_OPASSIGN, N_POSTINC, N_COND, N_COMMA, N_ADDR,
+	N_DEREF, N_MEMBER, N_CAST, N_CALL,
+	N_RETURN, N_EXPR_STMT, N_DECL, N_BLOCK, N_IF, N_WHILE, N_DO, N_FOR,
+	N_BREAK, N_CONTINUE, N_SWITCH, N_CASE, N_GOTO, N_LABEL, N_FUNC
+};
+
+struct node {
+	enum node_kind kind;
+	int op;
+	long ival;
+	int offset;
+	int label;
+	char *name;
+	char *text;
+	struct type *ty;
+	struct node *lhs;
+	struct node *rhs;
+	struct node *body;
+	struct node *init;
+	struct node *step;
+	struct node *next;
+	struct node *cases;
+	struct node *cnext;
+	int line;
+};
+
+struct target {
+	int bits;
+	int word;
+	char sfx;
+	const char *ax;
+	const char *bx;
+	const char *cx;
+	const char *dx;
+	const char *di;
+	const char *si;
+	const char *bp;
+	const char *sp;
+	const char *as_flag;
+	const char *ld_emul;
+	const char *cc_flag;
+};
+
+extern const struct target *tg;
+extern const char *cur_file;
+extern struct type *ty_void;
+extern struct type *ty_char;
+extern struct type *ty_int;
+extern struct type *ty_long;
+extern struct node *g_globals;
+extern struct node *g_strings;
+
+void die(const char *fmt, ...);
+void die_at(int line, const char *fmt, ...);
+void *xalloc(size_t n);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+char *read_file(const char *path);
+
+struct token *lex_all(const char *src);
+struct node *parse_unit(struct token *toks);
+void gen_unit(struct node *unit, FILE *out);
+
+char *preprocess(const char *src, const char *path);
+void pp_define(const char *name, const char *value);
+
+void target_set(int bits);
+int host_bits(void);
+
+void types_init(void);
+struct type *ptr_to(struct type *base);
+struct type *array_of(struct type *base, long len);
+struct type *new_struct(int is_union);
+int align_to(int n, int a);
+int is_integer(struct type *t);
+int is_ptr(struct type *t);
+int is_scalar(struct type *t);
+
+#endif

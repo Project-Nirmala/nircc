@@ -1,0 +1,6 @@
+Nirmala C Compiler
+- Milestones:
+-- local variables
+-- if, while, for, &&, ||
+-- function, parameter, recursive
+-- global variables and literal strings
