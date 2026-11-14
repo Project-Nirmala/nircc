@@ -60,98 +60,110 @@ static void emit_test(void)
 	emit("\tcmp%c $0, %s", tg->sfx, tg->ax);
 }
 
-static void load_ax(int size, const char *mem)
+static void load_ax(struct type *ty, const char *mem)
 {
-	if (size == 1)
-		emit("\tmovsb%c %s, %s", tg->sfx, mem, tg->ax);
-	else if (size == 4 && tg->bits == 64)
-		emit("\tmovslq %s, %%rax", mem);
-	else if (size == 4)
-		emit("\tmovl %s, %%eax", mem);
-	else
-		emit("\tmov%c %s, %s", tg->sfx, mem, tg->ax);
+    int size;
+    int u;
+
+    size = ty->size;
+    u = ty->is_unsigned;
+    if (size == 1)
+        emit("\tmov%cb%c %s, %s", u ? 'z' : 's', tg->sfx, mem, tg->ax);
+    else if (size == 2)
+        emit("\tmov%cw%c %s, %s", u ? 'z' : 's', tg->sfx, mem, tg->ax);
+    else if (size == 4 && tg->bits == 64 && u)
+        emit("\tmovl %s, %%eax", mem);
+    else if (size == 4 && tg->bits == 64)
+        emit("\tmovslq %s, %%rax", mem);
+    else if (size == 4)
+        emit("\tmovl %s, %%eax", mem);
+    else
+        emit("\tmov%c %s, %s", tg->sfx, mem, tg->ax);
 }
 
 static void store_ax(int size, const char *mem)
 {
-	if (size == 1)
-		emit("\tmovb %%al, %s", mem);
-	else if (size == 4)
-		emit("\tmovl %%eax, %s", mem);
-	else
-		emit("\tmov%c %s, %s", tg->sfx, tg->ax, mem);
+    if (size == 1)
+        emit("\tmovb %%al, %s", mem);
+    else if (size == 2)
+        emit("\tmovw %%ax, %s", mem);
+    else if (size == 4)
+        emit("\tmovl %%eax, %s", mem);
+    else
+        emit("\tmov%c %s, %s", tg->sfx, tg->ax, mem);
 }
 
 static void normalize(struct type *t)
 {
-	if (tg->bits == 64 && t->kind == TY_INT)
-		emit("\tmovslq %%eax, %%rax");
-	else if (t->kind == TY_CHAR)
-		emit("\tmovsb%c %%al, %s", tg->sfx, tg->ax);
+    if (t->kind == TY_CHAR)
+        emit("\tmov%cb%c %%al, %s", t->is_unsigned ? 'z' : 's', tg->sfx,
+             tg->ax);
+    else if (t->kind == TY_SHORT)
+        emit("\tmov%cw%c %%ax, %s", t->is_unsigned ? 'z' : 's', tg->sfx,
+             tg->ax);
+    else if (tg->bits == 64 && t->kind == TY_INT && t->is_unsigned)
+        emit("\tmovl %%eax, %%eax");
+    else if (tg->bits == 64 && t->kind == TY_INT)
+        emit("\tmovslq %%eax, %%rax");
 }
 
-static void gen_binop(int op, struct type *ty)
+static void gen_binop(int op, struct type *ty, int uns)
 {
-	const char *set;
+    const char *set;
 
-	switch (op) {
-	case T_PLUS:
-		emit("\tadd%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_MINUS:
-		emit("\tsub%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_STAR:
-		emit("\timul%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_SLASH:
-	case T_PERCENT:
-		normalize(ty);
-		emit(tg->bits == 64 ? "\tcqto" : "\tcltd");
-		emit("\tidiv%c %s", tg->sfx, tg->di);
-		if (op == T_PERCENT)
-			emit("\tmov%c %s, %s", tg->sfx, tg->dx, tg->ax);
-		return;
-	case T_AMP:
-		emit("\tand%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_PIPE:
-		emit("\tor%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_CARET:
-		emit("\txor%c %s, %s", tg->sfx, tg->di, tg->ax);
-		return;
-	case T_SHL:
-	case T_SHR:
-		if (strcmp(tg->di, tg->cx) != 0)
-			emit("\tmov%c %s, %s", tg->sfx, tg->di, tg->cx);
-		emit("\t%s%c %%cl, %s", op == T_SHL ? "shl" : "sar", tg->sfx,
-		     tg->ax);
-		if (op == T_SHL)
-			normalize(ty);
-		return;
-	case T_LT:
-		set = "setl";
-		break;
-	case T_GT:
-		set = "setg";
-		break;
-	case T_LE:
-		set = "setle";
-		break;
-	case T_GE:
-		set = "setge";
-		break;
-	case T_EQ:
-		set = "sete";
-		break;
-	default:
-		set = "setne";
-		break;
-	}
-	emit("\tcmp%c %s, %s", tg->sfx, tg->di, tg->ax);
-	emit("\t%s %%al", set);
-	emit("\tmovzb%c %%al, %s", tg->sfx, tg->ax);
+    switch (op) {
+    case T_PLUS:
+        emit("\tadd%c %s, %s", tg->sfx, tg->di, tg->ax);
+        normalize(ty);
+        return;
+    case T_MINUS:
+        emit("\tsub%c %s, %s", tg->sfx, tg->di, tg->ax);
+        normalize(ty);
+        return;
+    case T_STAR:
+        emit("\timul%c %s, %s", tg->sfx, tg->di, tg->ax);
+        normalize(ty);
+        return;
+    case T_SLASH:
+    case T_PERCENT:
+        if (uns) {
+            emit("\txorl %%edx, %%edx");
+            emit("\tdiv%c %s", tg->sfx, tg->di);
+        } else {
+            emit(tg->bits == 64 ? "\tcqto" : "\tcltd");
+            emit("\tidiv%c %s", tg->sfx, tg->di);
+        }
+        if (op == T_PERCENT)
+            emit("\tmov%c %s, %s", tg->sfx, tg->dx, tg->ax);
+        return;
+    case T_AMP:
+        emit("\tand%c %s, %s", tg->sfx, tg->di, tg->ax);
+        return;
+    case T_PIPE:
+        emit("\tor%c %s, %s", tg->sfx, tg->di, tg->ax);
+        return;
+    case T_CARET:
+        emit("\txor%c %s, %s", tg->sfx, tg->di, tg->ax);
+        return;
+    case T_SHL:
+    case T_SHR:
+        if (strcmp(tg->di, tg->cx) != 0)
+            emit("\tmov%c %s, %s", tg->sfx, tg->di, tg->cx);
+        emit("\t%s%c %%cl, %s", op == T_SHL ? "shl" : uns ? "shr" : "sar", tg->sfx,
+             tg->ax);
+        if (op == T_SHL)
+            normalize(ty);
+        return;
+    case T_LT: set = uns ? "setb" : "setl"; break;
+    case T_GT: set = uns ? "seta" : "setg"; break;
+    case T_LE: set = uns ? "setbe" : "setle"; break;
+    case T_GE: set = uns ? "setae" : "setge"; break;
+    case T_EQ: set = "sete"; break;
+    default: set = "setne"; break;
+    }
+    emit("\tcmp%c %s, %s", tg->sfx, tg->di, tg->ax);
+    emit("\t%s %%al", set);
+    emit("\tmovzb%c %%al, %s", tg->sfx, tg->ax);
 }
 
 static void gen_expr(struct node *n);
@@ -204,17 +216,17 @@ static void gen_load_value(struct node *n)
 
 	if (n->kind == N_VAR) {
 		sprintf(buf, "%d(%s)", n->offset, tg->bp);
-		load_ax(n->ty->size, buf);
+		load_ax(n->ty, buf);
 		return;
 	}
 	if (n->kind == N_GVAR) {
 		sprintf(buf, tg->bits == 64 ? "%s(%%rip)" : "%s", n->name);
-		load_ax(n->ty->size, buf);
+		load_ax(n->ty, buf);
 		return;
 	}
 	gen_addr(n);
 	sprintf(buf, "(%s)", tg->ax);
-	load_ax(n->ty->size, buf);
+	load_ax(n->ty, buf);
 }
 
 
@@ -229,8 +241,8 @@ static void gen_opassign(struct node *n)
 	emit("\tmov%c %s, %s", tg->sfx, tg->ax, tg->di);
 	peek_to(tg->ax);
 	sprintf(buf, "(%s)", tg->ax);
-	load_ax(n->lhs->ty->size, buf);
-	gen_binop(n->op, n->ty);
+	load_ax(n->lhs->ty, buf);
+	gen_binop(n->op, n->ty, n->lhs->ty->is_unsigned);
 	peek_to(tg->di);
 	sprintf(buf, "(%s)", tg->di);
 	store_ax(n->lhs->ty->size, buf);
@@ -308,6 +320,12 @@ static void gen_expr(struct node *n)
 		gen_expr(n->lhs);
 		emit("\tneg%c %s", tg->sfx, tg->ax);
 		return;
+	case N_NOT:
+		gen_expr(n->lhs);
+		emit_test();
+		emit("\tsete %%al");
+		emit("\tmovzb%c %%al, %s", tg->sfx, tg->ax);
+		return;
 	case N_BNOT:
 		gen_expr(n->lhs);
 		emit("\tnot%c %s", tg->sfx, tg->ax);
@@ -358,13 +376,17 @@ static void gen_expr(struct node *n)
 	case N_ADDR:
 		gen_addr(n->lhs);
 		return;
+	case N_CAST:
+		gen_expr(n->lhs);
+		normalize(n->ty);
+		return;
 	case N_BINOP:
 		gen_expr(n->lhs);
 		push_ax();
 		gen_expr(n->rhs);
 		emit("\tmov%c %s, %s", tg->sfx, tg->ax, tg->di);
 		pop_to(tg->ax);
-		gen_binop(n->op, n->ty);
+		gen_binop(n->op, n->ty, (int)n->ival);
 		return;
 	case N_VAR:
 	case N_GVAR:
@@ -433,6 +455,7 @@ static void gen_stmt(struct node *n)
 	int a;
 	int b;
 	int c;
+	char buf[32];
 
 	switch (n->kind) {
 	case N_RETURN:
@@ -442,8 +465,8 @@ static void gen_stmt(struct node *n)
 	case N_DECL:
 		if (n->rhs) {
 			gen_expr(n->rhs);
-			emit("\tmov%c %s, %d(%s)", tg->sfx, tg->ax, n->offset,
-			     tg->bp);
+			sprintf(buf, "%d(%s)", n->offset, tg->bp);
+			store_ax(n->ty->size, buf);
 		}
 		return;
 	case N_EXPR_STMT:
@@ -551,7 +574,8 @@ static void gen_func(struct node *fn)
 	depth = 0;
 	brk_top = 0;
 	cont_top = 0;
-	emit("\t.globl %s", fn->name);
+	if (!fn->op)
+		emit("\t.globl %s", fn->name);
 	emit("\t.type %s, @function", fn->name);
 	emit("%s:", fn->name);
 	emit("\tpush%c %s", tg->sfx, tg->bp);
@@ -583,26 +607,35 @@ static int item_size(struct node *it){
 	return it->kind == N_STR ? tg->word : it->ty->size;
 }
 
-static void gen_global(struct node *g){
-	struct node *it;
-	int written;
-	if (!g->op) {
-		emit("\t.comm %s,%d,%d", g->name, g->ty->size ? g->ty->size : 1,
-		     g->ty->align);
-		return;
-	}
-	emit("\t.data");
-	emit("\t.align %d", g->ty->align);
-	emit("\t.globl %s", g->name);
-	emit("%s:", g->name);
-	written = 0;
-	for (it = g->init; it; it = it->next) {
-		emit_item(it);
-		written += item_size(it);
-	}
-	if (g->ty->size > written)
-		emit("\t.zero %d", g->ty->size - written);
-	emit("\t.text");
+static void gen_global(struct node *g)
+{
+    struct node *it;
+    int written;
+
+    if (!g->op) {
+        if (g->label)
+            emit("\t.local %s", g->name);
+        emit("\t.comm %s,%d,%d", g->name, g->ty->size ? g->ty->size : 1,
+             g->ty->align);
+        return;
+    }
+    emit("\t.data");
+    emit("\t.align %d", g->ty->align);
+    if (!g->label)
+        emit("\t.globl %s", g->name);
+    emit("%s:", g->name);
+    written = 0;
+    for (it = g->init; it; it = it->next) {
+        if (it->offset > written) {
+            emit("\t.zero %d", it->offset - written);
+            written = it->offset;
+        }
+        emit_item(it);
+        written += item_size(it);
+    }
+    if (g->ty->size > written)
+        emit("\t.zero %d", g->ty->size - written);
+    emit("\t.text");
 }
 
 static void gen_string(struct node *s){

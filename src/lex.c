@@ -31,6 +31,9 @@ static const struct kw kws[] = {
 	{ "extern", T_KW_EXTERN },
 	{ "const", T_KW_CONST },
 	{ "volatile", T_KW_CONST },
+	{ "unsigned", T_KW_UNSIGNED }, 
+	{ "signed", T_KW_SIGNED }, 
+	{ "short", T_KW_SHORT },
 	{ NULL, T_EOF }
 };
 

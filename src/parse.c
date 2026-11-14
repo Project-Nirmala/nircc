@@ -10,6 +10,7 @@ struct sym {
 	int nparams;
 	long ival;
 	struct sym *next;
+	char *label;
 };
 
 struct tag {
@@ -33,6 +34,9 @@ struct node *g_strings;
 static int frame;
 static int brk_depth;
 static int cont_depth;
+
+static int nstatic;
+static int cur_static;
 
 static struct node *new_node(enum node_kind kind, int line)
 {
@@ -138,6 +142,8 @@ static struct type *declarator(struct type *base, char **name);
 static struct node *cond_expr(void);
 static struct node *cond(void);
 
+static void global_var(char *name, struct type *ty, int storage, int line);
+
 static struct node *num(long v)
 {
 	struct node *n;
@@ -222,6 +228,9 @@ static int token_is_type(struct token *t)
 	case T_KW_ENUM:
 	case T_KW_TYPEDEF:
 	case T_KW_STATIC:
+	case T_KW_UNSIGNED:
+	case T_KW_SIGNED:
+	case T_KW_SHORT:
 	case T_KW_EXTERN:
 		return 1;
 	case T_IDENT:
@@ -351,70 +360,74 @@ static struct type *enum_spec(void)
 	return ty_int;
 }
 
+static struct type *finish_type(struct type *t, int uns, int sh)
+{
+    if (!t && (uns || sh))
+        t = ty_int;
+    if (!t)
+        return NULL;
+    if (sh && t->kind == TY_INT)
+        return uns ? ty_ushort : ty_short;
+    if (!uns)
+        return t;
+    if (t->kind == TY_CHAR)
+        return ty_uchar;
+    if (t->kind == TY_INT)
+        return ty_uint;
+    if (t->kind == TY_LONG)
+        return ty_ulong;
+    die_at(cur->line, "invalid use of unsigned");
+    return t;
+}
+
 static struct type *specifiers(int *storage)
 {
-	struct type *t;
-	struct sym *s;
+    struct type *t;
+    struct sym *s;
+    int uns;
+    int sh;
 
-	t = NULL;
-	for (;;) {
-		switch (cur->kind) {
-		case T_KW_CONST:
-			advance();
-			continue;
-		case T_KW_TYPEDEF:
-			if (storage)
-				*storage |= 4;
-			advance();
-			continue;
-		case T_KW_STATIC:
-			if (storage)
-				*storage |= 1;
-			advance();
-			continue;
-		case T_KW_EXTERN:
-			if (storage)
-				*storage |= 2;
-			advance();
-			continue;
-		case T_KW_STRUCT:
-		case T_KW_UNION:
-			t = struct_spec();
-			continue;
-		case T_KW_ENUM:
-			t = enum_spec();
-			continue;
-		case T_KW_INT:
-			if (!t)
-				t = ty_int;
-			advance();
-			continue;
-		case T_KW_CHAR:
-			t = ty_char;
-			advance();
-			continue;
-		case T_KW_LONG:
-			t = ty_long;
-			advance();
-			continue;
-		case T_KW_VOID:
-			t = ty_void;
-			advance();
-			continue;
-		case T_IDENT:
-			if (t)
-				return t;
-			s = lookup(cur->text);
-			if (s && s->kind == S_TYPEDEF) {
-				t = s->ty;
-				advance();
-				continue;
-			}
-			return t;
-		default:
-			return t;
-		}
-	}
+    t = NULL;
+    uns = 0;
+    sh = 0;
+    for (;;) {
+        switch (cur->kind) {
+        case T_KW_TYPEDEF: *storage |= 1; advance(); continue;
+        case T_KW_STATIC: *storage |= 2; advance(); continue;
+        case T_KW_EXTERN: *storage |= 4; advance(); continue;
+        case T_KW_CONST: advance(); continue;
+        case T_KW_UNSIGNED: uns = 1; advance(); continue;
+        case T_KW_SIGNED: advance(); continue;
+        case T_KW_SHORT: sh = 1; advance(); continue;
+        case T_KW_INT:
+            if (!t)
+                t = ty_int;
+            advance();
+            continue;
+        case T_KW_CHAR: t = ty_char; advance(); continue;
+        case T_KW_LONG: t = ty_long; advance(); continue;
+        case T_KW_VOID: t = ty_void; advance(); continue;
+        case T_KW_STRUCT:
+        case T_KW_UNION:
+            t = struct_spec();
+            continue;
+        case T_KW_ENUM:
+            t = enum_spec();
+            continue;
+        case T_IDENT:
+            if (!t && !uns && !sh) {
+                s = lookup(cur->text);
+                if (s && s->kind == S_TYPEDEF) {
+                    t = s->ty;
+                    advance();
+                    continue;
+                }
+            }
+            return finish_type(t, uns, sh);
+        default:
+            return finish_type(t, uns, sh);
+        }
+    }
 }
 
 static struct type *array_suffix(struct type *base)
@@ -520,56 +533,56 @@ static struct node *scale(struct node *r, struct type *ptr)
 
 static struct node *mk_binop(int op, struct node *l, struct node *r, int line)
 {
-	struct node *n;
-	struct node *d;
-	struct node *t;
-	int size;
+    struct node *n;
+    struct node *d;
+    struct node *t;
 
-	l = decay(l);
-	r = decay(r);
-	n = new_node(N_BINOP, line);
-	n->op = op;
-	if (op == T_PLUS && is_integer(l->ty) && is_ptr(r->ty)) {
-		t = l;
-		l = r;
-		r = t;
-	}
-	if ((op == T_PLUS || op == T_MINUS) && is_ptr(l->ty)
-	    && is_integer(r->ty)) {
-		n->lhs = l;
-		n->rhs = scale(r, l->ty);
-		n->ty = l->ty;
-		return n;
-	}
-	if (op == T_MINUS && is_ptr(l->ty) && is_ptr(r->ty)) {
-		n->lhs = l;
-		n->rhs = r;
-		n->ty = ty_long;
-		size = l->ty->base->size;
-		if (size > 1) {
-			d = new_node(N_BINOP, line);
-			d->op = T_SLASH;
-			d->lhs = n;
-			d->rhs = num(size);
-			d->ty = ty_long;
-			return d;
-		}
-		return n;
-	}
-	n->lhs = l;
-	n->rhs = r;
-	if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
-	    || op == T_EQ || op == T_NE) {
-		if (!is_scalar(l->ty) || !is_scalar(r->ty))
-			die_at(line, "invalid operands to comparison");
-		n->ty = ty_int;
-		return n;
-	}
-	if (!is_integer(l->ty) || !is_integer(r->ty))
-		die_at(line, "invalid operands to binary operator");
-	n->ty = (l->ty->kind == TY_LONG || r->ty->kind == TY_LONG)
-	    ? ty_long : ty_int;
-	return n;
+    l = decay(l);
+    r = decay(r);
+    n = new_node(N_BINOP, line);
+    n->op = op;
+    if (op == T_PLUS && is_integer(l->ty) && is_ptr(r->ty)) {
+        t = l;
+        l = r;
+        r = t;
+    }
+    if ((op == T_PLUS || op == T_MINUS) && is_ptr(l->ty)
+        && is_integer(r->ty)) {
+        n->lhs = l;
+        n->rhs = scale(r, l->ty);
+        n->ty = l->ty;
+        return n;
+    }
+    if (op == T_MINUS && is_ptr(l->ty) && is_ptr(r->ty)) {
+        n->lhs = l;
+        n->rhs = r;
+        n->ty = ty_long;
+        if (l->ty->base->size > 1) {
+            d = new_node(N_BINOP, line);
+            d->op = T_SLASH;
+            d->lhs = n;
+            d->rhs = num(l->ty->base->size);
+            d->ty = ty_long;
+            return d;
+        }
+        return n;
+    }
+    n->lhs = l;
+    n->rhs = r;
+    if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
+        || op == T_EQ || op == T_NE) {
+        if (!is_scalar(l->ty) || !is_scalar(r->ty))
+            die_at(line, "invalid operands to comparison");
+        n->ty = ty_int;
+        n->ival = (is_integer(l->ty) && is_integer(r->ty))
+            ? common_type(l->ty, r->ty)->is_unsigned : 1;
+        return n;
+    }
+    if (!is_integer(l->ty) || !is_integer(r->ty))
+        die_at(line, "invalid operands to binary operator");
+    n->ty = common_type(l->ty, r->ty);
+    n->ival = n->ty->is_unsigned;
+    return n;
 }
 
 static struct node *call(void)
@@ -688,6 +701,7 @@ static void global_var(char *name, struct type *ty, int storage, int line)
 	}
 	g = new_node(N_DECL, line);
 	g->name = name;
+	g->label = (storage & 1) != 0;
 	items = NULL;
 	tail = NULL;
 	count = 0;
@@ -778,7 +792,7 @@ static struct node *primary(void)
 			return n;
 		}
 		n = new_node(s->kind == S_GLOBAL ? N_GVAR : N_VAR, cur->line);
-		n->name = s->name;
+		n->name = s->label ? s->label : s->name;
 		n->offset = s->offset;
 		n->ty = s->ty;
 		cur++;
@@ -921,7 +935,7 @@ static struct node *unary(void)
 			die_at(line, "invalid operand to unary '-'");
 		n = new_node(N_NEG, line);
 		n->lhs = o;
-		n->ty = o->ty->kind == TY_LONG ? ty_long : ty_int;
+		n->ty = promote(o->ty);
 		return n;
 	case T_PLUS:
 		advance();
@@ -936,7 +950,7 @@ static struct node *unary(void)
 			die_at(line, "invalid operand to '~'");
 		n = new_node(N_BNOT, line);
 		n->lhs = o;
-		n->ty = o->ty->kind == TY_LONG ? ty_long : ty_int;
+		n->ty = promote(o->ty);
 		return n;
 	case T_INC:
 	case T_DEC:
@@ -1073,8 +1087,7 @@ static struct node *cond(void)
 	else if (is_ptr(b->ty))
 		n->ty = b->ty;
 	else
-		n->ty = (a->ty->kind == TY_LONG || b->ty->kind == TY_LONG)
-		    ? ty_long : ty_int;
+		n->ty = common_type(a->ty, b->ty);
 	return n;
 }
 
@@ -1285,8 +1298,6 @@ static struct node *local_decl(void)
 	base = specifiers(&storage);
 	if (!base)
 		die_at(line, "expected type");
-	if (storage & 1)
-		die_at(line, "static locals need M10");
 	blk = new_node(N_BLOCK, line);
 	head.next = NULL;
 	t = &head;
@@ -1304,6 +1315,18 @@ static struct node *local_decl(void)
 		}
 		if (ty->kind == TY_VOID)
 			die_at(line, "variable '%s' has type void", name);
+		if (storage & 1) {
+			char *lbl;
+
+			lbl = xalloc(24);
+			sprintf(lbl, ".LS%d", nstatic++);
+			global_var(lbl, ty, 1, line);
+			s = add_sym(name, S_GLOBAL, line, 0, ty);
+			s->label = lbl;
+			if (!accept(T_COMMA))
+				break;
+			continue;
+		}
 		if (ty->kind == TY_ARRAY && ty->len < 0 && cur->kind != T_ASSIGN)
 			die_at(line, "array size missing for '%s'", name);
 		s = add_sym(name, S_LOCAL, line,
@@ -1484,7 +1507,6 @@ static struct node *stmt(void)
 	}
 	if (token_is_type(cur))
 		return local_decl();
-
 	n = new_node(N_EXPR_STMT, cur->line);
 	n->lhs = expr();
 	expect(T_SEMI, "';'");
@@ -1511,6 +1533,7 @@ static struct node *function(struct type *ret, char *name, int line)
 	fn = new_node(N_FUNC, line);
 	fn->name = name;
 	fn->ty = ret;
+	fn->op = cur_static;
 	gsave = syms;
 	scope_start = syms;
 	frame = 0;
@@ -1611,7 +1634,8 @@ struct node *parse_unit(struct token *toks)
 			if (!name)
 				die_at(line, "expected identifier");
 			if (cur->kind == T_LPAREN) {
-				n = function(ty, name, line);
+			cur_static = (storage & 1) != 0;
+			n = function(ty, name, line);
 				if (n) {
 					tail->next = n;
 					tail = tail->next;

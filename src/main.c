@@ -14,9 +14,24 @@ int main(int argc, char **argv)
 	in = NULL;
 	outpath = NULL;
 	bits = host_bits();
+	int only_pp;
+	char *eq;
+	char *pre;
+	only_pp = 0;
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
 			outpath = argv[++i];
+        else if (strcmp(argv[i], "-E") == 0)
+            only_pp = 1;
+        else if (strncmp(argv[i], "-D", 2) == 0) {
+            eq = strchr(argv[i] + 2, '=');
+            if (eq) {
+                *eq = '\0';
+                pp_define(argv[i] + 2, eq + 1);
+            } else {
+                pp_define(argv[i] + 2, "1");
+            }
+        }
 		else if (strcmp(argv[i], "-m32") == 0)
 			bits = 32;
 		else if (strcmp(argv[i], "-m64") == 0)
@@ -32,7 +47,12 @@ int main(int argc, char **argv)
 	types_init();
 	cur_file = in;
 	src = read_file(in);
-	toks = lex_all(src);
+	pre = preprocess(src, in);
+    if (only_pp) {
+        fputs(pre, stdout);
+        return 0;
+    }
+    toks = lex_all(pre);
 	unit = parse_unit(toks);
 	out = stdout;
 	if (outpath) {

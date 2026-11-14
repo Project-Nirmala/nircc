@@ -7,3 +7,5 @@ Nirmala C Compiler
 -- struct, union, enum, typedef
 -- switch, goto, do, ++, +=, ?:
 -- Array initializers
+-- Preprocessors
+-- unsigned, short, signed, size_t, static

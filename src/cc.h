@@ -21,7 +21,8 @@ enum tok_kind {
 	T_SHRASSIGN,
 	T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_AMP, T_PIPE, T_CARET,
 	T_TILDE, T_BANG, T_SHL, T_SHR,
-	T_LT, T_GT, T_LE, T_GE, T_EQ, T_NE, T_ANDAND, T_OROR, T_INC, T_DEC
+	T_LT, T_GT, T_LE, T_GE, T_EQ, T_NE, T_ANDAND, T_OROR, T_INC, T_DEC,
+	T_KW_UNSIGNED, T_KW_SIGNED, T_KW_SHORT
 };
 
 struct token {
@@ -33,7 +34,7 @@ struct token {
 };
 
 enum type_kind {
-	TY_VOID, TY_CHAR, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT
+	TY_VOID, TY_CHAR, TY_SHORT, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT
 };
 
 struct member {
@@ -48,6 +49,7 @@ struct type {
 	int size;
 	int align;
 	int is_union;
+	int is_unsigned;
 	long len;
 	struct type *base;
 	struct member *members;
@@ -107,12 +109,23 @@ extern struct type *ty_long;
 extern struct node *g_globals;
 extern struct node *g_strings;
 
+extern struct type *ty_short;
+extern struct type *ty_uchar;
+extern struct type *ty_ushort;
+extern struct type *ty_uint;
+extern struct type *ty_ulong;
+struct type *promote(struct type *t);
+struct type *common_type(struct type *a, struct type *b);
+
 void die(const char *fmt, ...);
 void die_at(int line, const char *fmt, ...);
 void *xalloc(size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
 char *read_file(const char *path);
+
+char *preprocess(const char *src, const char *path);
+void pp_define(const char *name, const char *value);
 
 struct token *lex_all(const char *src);
 struct node *parse_unit(struct token *toks);
