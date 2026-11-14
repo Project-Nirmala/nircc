@@ -290,7 +290,8 @@ static struct node *decay(struct node *n)
 
 static int is_lvalue(struct node *n)
 {
-	return n->kind == N_VAR || n->kind == N_DEREF;
+	return n->kind == N_VAR || n->kind == N_GVAR || n->kind == N_DEREF
+	    || n->kind == N_MEMBER;
 }
 
 static struct node *mk_deref(struct node *p, int line)
@@ -483,26 +484,85 @@ static void add_global_node(struct node *n)
 	gl_tail = n;
 }
 
+static struct node *cond_expr(void);
+
 static void global_var(char *name, struct type *ty, int storage, int line)
 {
 	struct node *g;
+	struct node *items;
+	struct node *it;
+	struct node *tail;
+	struct node *e;
+	long count;
+	long i;
 
-	if (storage & 4) {
+	if (storage & 2) {
 		add_sym(name, S_GLOBAL, line, 0, ty);
 		return;
 	}
 	g = new_node(N_DECL, line);
 	g->name = name;
+	items = NULL;
+	tail = NULL;
+	count = 0;
 	if (accept(T_ASSIGN)) {
 		g->op = 1;
 		if (ty->kind == TY_ARRAY && cur->kind == T_STR) {
-			struct node *it = add_string(cur);
+			it = add_string(cur);
 			advance();
-			g->init = str_ref(it, line);
-			g->ival = it->ival;
+			for (i = 0; i <= it->ival; i++) {
+				e = num(i == it->ival ? 0
+				    : (signed char)it->text[i]);
+				e->ty = ty_char;
+				if (tail)
+					tail->next = e;
+				else
+					items = e;
+				tail = e;
+				count++;
+			}
+		} else if (ty->kind == TY_ARRAY) {
+			expect(T_LBRACE, "'{'");
+			while (cur->kind != T_RBRACE) {
+				e = decay(cond_expr());
+				if (e->kind != N_ADDR)
+					e = num(const_eval(e));
+				else if (e->lhs->kind != N_STR)
+					die_at(line, "bad initializer");
+				else
+					e = str_ref(e->lhs, line);
+				e->next = NULL;
+				if (e->kind == N_NUM)
+					e->ty = ty->base;
+				if (tail)
+					tail->next = e;
+				else
+					items = e;
+				tail = e;
+				count++;
+				if (!accept(T_COMMA))
+					break;
+			}
+			expect(T_RBRACE, "'}'");
 		} else {
-			die_at(line, "unsupported global initializer");
+			e = decay(cond_expr());
+			if (e->kind == N_ADDR && e->lhs->kind == N_STR)
+				e = str_ref(e->lhs, line);
+			else {
+				e = num(const_eval(e));
+				e->ty = ty;
+			}
+			items = e;
+			count = 1;
 		}
+		if (ty->kind == TY_ARRAY && ty->len < 0)
+			ty = array_of(ty->base, count);
+		else if (ty->kind == TY_ARRAY && count > ty->len)
+			die_at(line, "too many initializers");
+		g->init = items;
+		g->ival = count;
+	} else if (ty->kind == TY_ARRAY && ty->len < 0) {
+		die_at(line, "array size missing for '%s'", name);
 	}
 	g->ty = ty;
 	add_sym(name, S_GLOBAL, line, 0, ty);
@@ -526,7 +586,7 @@ static struct node *primary(void)
 		if (!s)
 			die_at(cur->line, "undeclared identifier '%s'",
 			       cur->text);
-		n = new_node(N_VAR, cur->line);
+		n = new_node(s->kind == S_GLOBAL ? N_GVAR : N_VAR, cur->line);
 		n->name = s->name;
 		n->offset = s->offset;
 		n->ty = s->ty;
@@ -935,6 +995,7 @@ static struct node *function(void)
 	struct type *pty;
 	char *name;
 	char *pname;
+	struct sym *gsave;
 	int nparams;
 	int line;
 
@@ -950,8 +1011,8 @@ static struct node *function(void)
 	fn = new_node(N_FUNC, line);
 	fn->name = name;
 	fn->ty = ret;
-	syms = NULL;
-	scope_start = NULL;
+	gsave = syms;
+	scope_start = syms;
 	frame = 0;
 	brk_depth = 0;
 	cont_depth = 0;
@@ -998,8 +1059,10 @@ static struct node *function(void)
 		expect(T_RPAREN, "')'");
 	}
 	add_func(name, ret, nparams);
-	if (accept(T_SEMI))
+	if (accept(T_SEMI)) {
+		syms = gsave;
 		return NULL;
+	}
 	if (cur->kind != T_LBRACE)
 		die_at(cur->line, "expected '{'");
 	head.next = NULL;
@@ -1015,6 +1078,8 @@ static struct node *function(void)
 	fn->lhs = phead.next;
 	fn->ival = nparams < 0 ? 0 : nparams;
 	fn->offset = (frame + 15) & ~15;
+	syms = gsave;
+	scope_start = NULL;
 	return fn;
 }
 
@@ -1064,11 +1129,8 @@ struct node *parse_unit(struct token *toks)
 				storage |= 2;
 			base = specifiers();
 			ty = declarator(base, &name);
-			if (accept(T_SEMI)) {
-				add_sym(name, S_GLOBAL, line, 0, ty);
-			} else {
-				global_var(name, ty, storage, line);
-			}
+			global_var(name, ty, storage, line);
+			expect(T_SEMI, "';'");
 		}
 	}
 	if (!head.next && !g_globals)
