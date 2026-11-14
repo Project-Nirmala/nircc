@@ -7,9 +7,16 @@ static const char *argreg[6] = {
 	"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"
 };
 
+struct ulabel {
+	char *name;
+	int id;
+	struct ulabel *next;
+};
+
 static FILE *out;
 
 static int nlabel;
+static struct ulabel *ulabels;
 static int depth;
 static int brk_top;
 static int cont_top;
@@ -105,6 +112,42 @@ static void gen_binop(int op, struct type *ty)
 		if (op == T_PERCENT)
 			emit("\tmov%c %s, %s", tg->sfx, tg->dx, tg->ax);
 		return;
+	case T_AMP:
+		emit("\tand%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_PIPE:
+		emit("\tor%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_CARET:
+		emit("\txor%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_SHL:
+	case T_SHR:
+		if (strcmp(tg->di, tg->cx) != 0)
+			emit("\tmov%c %s, %s", tg->sfx, tg->di, tg->cx);
+		emit("\t%s%c %%cl, %s", op == T_SHL ? "shl" : "sar", tg->sfx,
+		     tg->ax);
+		if (op == T_SHL)
+			normalize(ty);
+		return;
+	case T_AMP:
+		emit("\tand%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_PIPE:
+		emit("\tor%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_CARET:
+		emit("\txor%c %s, %s", tg->sfx, tg->di, tg->ax);
+		return;
+	case T_SHL:
+	case T_SHR:
+		if (strcmp(tg->di, tg->cx) != 0)
+			emit("\tmov%c %s, %s", tg->sfx, tg->di, tg->cx);
+		emit("\t%s%c %%cl, %s", op == T_SHL ? "shl" : "sar", tg->sfx,
+		     tg->ax);
+		if (op == T_SHL)
+			normalize(ty);
+		return;
 	case T_LT:
 		set = "setl";
 		break;
@@ -130,6 +173,36 @@ static void gen_binop(int op, struct type *ty)
 }
 
 static void gen_expr(struct node *n);
+
+static void peek_to(const char *reg)
+{
+	emit("\tmov%c (%s), %s", tg->sfx, tg->sp, reg);
+}
+
+static void copy_struct(int size)
+{
+	int i;
+
+	for (i = 0; i < size; i++) {
+		emit("\tmovb %d(%s), %%dl", i, tg->ax);
+		emit("\tmovb %%dl, %d(%s)", i, tg->di);
+	}
+}
+
+static void peek_to(const char *reg)
+{
+	emit("\tmov%c (%s), %s", tg->sfx, tg->sp, reg);
+}
+
+static void copy_struct(int size)
+{
+	int i;
+
+	for (i = 0; i < size; i++) {
+		emit("\tmovb %d(%s), %%dl", i, tg->ax);
+		emit("\tmovb %%dl, %d(%s)", i, tg->di);
+	}
+}
 
 static void gen_addr(struct node *n)
 {
@@ -178,6 +251,44 @@ static void gen_load_value(struct node *n)
 }
 
 
+
+static void gen_opassign(struct node *n)
+{
+	char buf[32];
+
+	gen_addr(n->lhs);
+	push_ax();
+	gen_expr(n->rhs);
+	emit("\tmov%c %s, %s", tg->sfx, tg->ax, tg->di);
+	peek_to(tg->ax);
+	sprintf(buf, "(%s)", tg->ax);
+	load_ax(n->lhs->ty->size, buf);
+	gen_binop(n->op, n->ty);
+	peek_to(tg->di);
+	sprintf(buf, "(%s)", tg->di);
+	store_ax(n->lhs->ty->size, buf);
+	emit("\tadd%c $%d, %s", tg->sfx, tg->word, tg->sp);
+	depth--;
+}
+
+static void gen_opassign(struct node *n)
+{
+	char buf[32];
+
+	gen_addr(n->lhs);
+	push_ax();
+	gen_expr(n->rhs);
+	emit("\tmov%c %s, %s", tg->sfx, tg->ax, tg->di);
+	peek_to(tg->ax);
+	sprintf(buf, "(%s)", tg->ax);
+	load_ax(n->lhs->ty->size, buf);
+	gen_binop(n->op, n->ty);
+	peek_to(tg->di);
+	sprintf(buf, "(%s)", tg->di);
+	store_ax(n->lhs->ty->size, buf);
+	emit("\tadd%c $%d, %s", tg->sfx, tg->word, tg->sp);
+	depth--;
+}
 
 static void gen_call(struct node *n)
 {
@@ -249,6 +360,62 @@ static void gen_expr(struct node *n)
 		gen_expr(n->lhs);
 		emit("\tneg%c %s", tg->sfx, tg->ax);
 		return;
+	case N_BNOT:
+		gen_expr(n->lhs);
+		emit("\tnot%c %s", tg->sfx, tg->ax);
+		return;
+	case N_COMMA:
+		gen_expr(n->lhs);
+		gen_expr(n->rhs);
+		return;
+	case N_COND:
+		lf = new_label();
+		le = new_label();
+		gen_expr(n->lhs);
+		emit_test();
+		emit("\tje .L%d", lf);
+		gen_expr(n->rhs);
+		emit("\tjmp .L%d", le);
+		emit_label(lf);
+		gen_expr(n->body);
+		emit_label(le);
+		return;
+	case N_OPASSIGN:
+		gen_opassign(n);
+		return;
+	case N_POSTINC:
+		gen_opassign(n);
+		emit("\t%s%c $%ld, %s", n->op == T_PLUS ? "sub" : "add",
+		     tg->sfx, n->rhs->ival, tg->ax);
+		return;
+	case N_BNOT:
+		gen_expr(n->lhs);
+		emit("\tnot%c %s", tg->sfx, tg->ax);
+		return;
+	case N_COMMA:
+		gen_expr(n->lhs);
+		gen_expr(n->rhs);
+		return;
+	case N_COND:
+		lf = new_label();
+		le = new_label();
+		gen_expr(n->lhs);
+		emit_test();
+		emit("\tje .L%d", lf);
+		gen_expr(n->rhs);
+		emit("\tjmp .L%d", le);
+		emit_label(lf);
+		gen_expr(n->body);
+		emit_label(le);
+		return;
+	case N_OPASSIGN:
+		gen_opassign(n);
+		return;
+	case N_POSTINC:
+		gen_opassign(n);
+		emit("\t%s%c $%ld, %s", n->op == T_PLUS ? "sub" : "add",
+		     tg->sfx, n->rhs->ival, tg->ax);
+		return;
 	case N_AND:
 	case N_OR:
 		lf = new_label();
@@ -290,6 +457,16 @@ static void gen_expr(struct node *n)
 			gen_load_value(n);
 		return;
 	case N_ASSIGN:
+		if (n->ty->kind == TY_STRUCT) {
+			gen_expr(n->rhs);
+			push_ax();
+			gen_addr(n->lhs);
+			emit("\tmov%c %s, %s", tg->sfx, tg->ax, tg->di);
+			pop_to(tg->ax);
+			copy_struct(n->ty->size);
+			emit("\tmov%c %s, %s", tg->sfx, tg->di, tg->ax);
+			return;
+		}
 		gen_expr(n->rhs);
 		if (n->lhs->kind == N_VAR) {
 			sprintf(buf, "%d(%s)", n->lhs->offset, tg->bp);
@@ -313,6 +490,36 @@ static void epilogue(void)
 	emit("\tmov%c %s, %s", tg->sfx, tg->bp, tg->sp);
 	emit("\tpop%c %s", tg->sfx, tg->bp);
 	emit("\tret");
+}
+
+static int user_label(const char *name)
+{
+	struct ulabel *u;
+
+	for (u = ulabels; u; u = u->next)
+		if (strcmp(u->name, name) == 0)
+			return u->id;
+	u = xalloc(sizeof *u);
+	u->name = (char *)name;
+	u->id = new_label();
+	u->next = ulabels;
+	ulabels = u;
+	return u->id;
+}
+
+static int user_label(const char *name)
+{
+	struct ulabel *u;
+
+	for (u = ulabels; u; u = u->next)
+		if (strcmp(u->name, name) == 0)
+			return u->id;
+	u = xalloc(sizeof *u);
+	u->name = (char *)name;
+	u->id = new_label();
+	u->next = ulabels;
+	ulabels = u;
+	return u->id;
 }
 
 static void gen_stmt(struct node *n)
@@ -387,6 +594,70 @@ static void gen_stmt(struct node *n)
 		}
 		emit_label(b);
 		return;
+	case N_SWITCH:
+		if (brk_top >= MAX_LOOP)
+			die_at(n->line, "loops nested too deeply");
+		b = new_label();
+		gen_expr(n->lhs);
+		for (s = n->cases; s; s = s->cnext) {
+			s->label = new_label();
+			emit("\tcmp%c $%ld, %s", tg->sfx, s->ival, tg->ax);
+			emit("\tje .L%d", s->label);
+		}
+		if (n->init) {
+			n->init->label = new_label();
+			emit("\tjmp .L%d", n->init->label);
+		} else {
+			emit("\tjmp .L%d", b);
+		}
+		brk_stack[brk_top++] = b;
+		gen_stmt(n->rhs);
+		brk_top--;
+		emit_label(b);
+		return;
+	case N_CASE:
+		emit_label(n->label);
+		gen_stmt(n->lhs);
+		return;
+	case N_GOTO:
+		emit("\tjmp .L%d", user_label(n->name));
+		return;
+	case N_LABEL:
+		emit_label(user_label(n->name));
+		gen_stmt(n->lhs);
+		return;
+	case N_SWITCH:
+		if (brk_top >= MAX_LOOP)
+			die_at(n->line, "loops nested too deeply");
+		b = new_label();
+		gen_expr(n->lhs);
+		for (s = n->cases; s; s = s->cnext) {
+			s->label = new_label();
+			emit("\tcmp%c $%ld, %s", tg->sfx, s->ival, tg->ax);
+			emit("\tje .L%d", s->label);
+		}
+		if (n->init) {
+			n->init->label = new_label();
+			emit("\tjmp .L%d", n->init->label);
+		} else {
+			emit("\tjmp .L%d", b);
+		}
+		brk_stack[brk_top++] = b;
+		gen_stmt(n->rhs);
+		brk_top--;
+		emit_label(b);
+		return;
+	case N_CASE:
+		emit_label(n->label);
+		gen_stmt(n->lhs);
+		return;
+	case N_GOTO:
+		emit("\tjmp .L%d", user_label(n->name));
+		return;
+	case N_LABEL:
+		emit_label(user_label(n->name));
+		gen_stmt(n->lhs);
+		return;
 	case N_BREAK:
 		emit("\tjmp .L%d", brk_stack[brk_top - 1]);
 		return;
@@ -403,6 +674,7 @@ static void gen_func(struct node *fn)
 	struct node *p;
 	int i;
 
+	ulabels = NULL;
 	depth = 0;
 	brk_top = 0;
 	cont_top = 0;

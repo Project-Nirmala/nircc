@@ -19,6 +19,18 @@ static const struct kw kws[] = {
 	{ "long", T_KW_LONG },
 	{ "void", T_KW_VOID },
 	{ "sizeof", T_KW_SIZEOF },
+	{ "switch", T_KW_SWITCH },
+	{ "case", T_KW_CASE },
+	{ "default", T_KW_DEFAULT },
+	{ "goto", T_KW_GOTO },
+	{ "struct", T_KW_STRUCT },
+	{ "union", T_KW_UNION },
+	{ "enum", T_KW_ENUM },
+	{ "typedef", T_KW_TYPEDEF },
+	{ "static", T_KW_STATIC },
+	{ "extern", T_KW_EXTERN },
+	{ "const", T_KW_CONST },
+	{ "volatile", T_KW_CONST },
 	{ NULL, T_EOF }
 };
 
@@ -28,14 +40,23 @@ struct op {
 };
 
 static const struct op ops[] = {
+	{ "<<=", T_SHLASSIGN }, { ">>=", T_SHRASSIGN },
+	{ "->", T_ARROW }, { "++", T_INC }, { "--", T_DEC },
+	{ "<<", T_SHL }, { ">>", T_SHR },
 	{ "<=", T_LE }, { ">=", T_GE }, { "==", T_EQ }, { "!=", T_NE },
 	{ "&&", T_ANDAND }, { "||", T_OROR },
+	{ "+=", T_ADDASSIGN }, { "-=", T_SUBASSIGN }, { "*=", T_MULASSIGN },
+	{ "/=", T_DIVASSIGN }, { "%=", T_MODASSIGN }, { "&=", T_ANDASSIGN },
+	{ "|=", T_ORASSIGN }, { "^=", T_XORASSIGN },
+	{ ".", T_DOT },
 	{ "+", T_PLUS }, { "-", T_MINUS }, { "*", T_STAR },
 	{ "/", T_SLASH }, { "%", T_PERCENT },
 	{ "<", T_LT }, { ">", T_GT }, { "=", T_ASSIGN },
 	{ "(", T_LPAREN }, { ")", T_RPAREN }, { ",", T_COMMA },
 	{ "{", T_LBRACE }, { "}", T_RBRACE }, { ";", T_SEMI },
 	{ "[", T_LBRACKET }, { "]", T_RBRACKET }, { "&", T_AMP }, { "!", T_BANG },
+	{ "?", T_QUESTION }, { ":", T_COLON }, { "|", T_PIPE },
+	{ "^", T_CARET }, { "~", T_TILDE },
 	{ NULL, T_EOF }
 };
 
