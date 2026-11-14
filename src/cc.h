@@ -135,6 +135,10 @@ char *read_file(const char *path);
 
 char *preprocess(const char *src, const char *path);
 void pp_define(const char *name, const char *value);
+void pp_add_include(const char *dir);
+void gen_set_opt(int level);
+int gen_opt(void);
+void peep_run(char **lines, int count, FILE *out, int opt);
 
 struct token *lex_all(const char *src);
 struct node *parse_unit(struct token *toks);

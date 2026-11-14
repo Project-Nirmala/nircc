@@ -3,3 +3,6 @@ out
 */*.o
 *.o
 nircc
+/cc
+out.s
+build/

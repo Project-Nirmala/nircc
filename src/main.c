@@ -32,6 +32,18 @@ int main(int argc, char **argv)
                 pp_define(argv[i] + 2, "1");
             }
         }
+		else if (strcmp(argv[i], "-O0") == 0)
+			gen_set_opt(0);
+		else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O") == 0)
+			gen_set_opt(1);
+		else if (strcmp(argv[i], "-O2") == 0 || strcmp(argv[i], "-O3") == 0)
+			gen_set_opt(2);
+		else if (strncmp(argv[i], "-I", 2) == 0) {
+			if (argv[i][2])
+				pp_add_include(argv[i] + 2);
+			else if (i + 1 < argc)
+				pp_add_include(argv[++i]);
+		}
 		else if (strcmp(argv[i], "-m32") == 0)
 			bits = 32;
 		else if (strcmp(argv[i], "-m64") == 0)
@@ -49,7 +61,12 @@ int main(int argc, char **argv)
 	src = read_file(in);
 	pre = preprocess(src, in);
     if (only_pp) {
-        fputs(pre, stdout);
+        out = outpath ? fopen(outpath, "w") : stdout;
+        if (!out)
+            die("cannot write '%s'", outpath);
+        fputs(pre, out);
+        if (out != stdout)
+            fclose(out);
         return 0;
     }
     toks = lex_all(pre);

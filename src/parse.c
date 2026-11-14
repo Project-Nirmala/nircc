@@ -624,6 +624,17 @@ static struct node *mk_binop(int op, struct node *l, struct node *r, int line)
         die_at(line, "invalid operands to binary operator");
     n->ty = common_type(l->ty, r->ty);
     n->ival = n->ty->is_unsigned;
+    if (gen_opt() >= 2 && l->kind == N_NUM && r->kind == N_NUM
+        && !n->ty->is_unsigned && (n->ty->size == 4 || n->ty->size == 8)
+        && (op == T_PLUS || op == T_MINUS || op == T_STAR || op == T_AMP
+            || op == T_PIPE || op == T_CARET)) {
+        n->ival = const_eval(n);
+        if (n->ty->size == 4)
+            n->ival = (long)(int)n->ival;
+        n->kind = N_NUM;
+        n->lhs = NULL;
+        n->rhs = NULL;
+    }
     return n;
 }
 
@@ -1759,46 +1770,46 @@ static struct node *stmt(void)
 
 static struct param *parse_params(int *nparams)
 {
-	struct param head;
-	struct param *t;
-	struct param *p;
-	struct type *base;
-	struct type *ty;
-	char *name;
-	int storage;
+    struct param head;
+    struct param *t;
+    struct param *p;
+    struct type *base;
+    struct type *ty;
+    char *name;
+    int storage;
 
-	head.next = NULL;
-	t = &head;
-	*nparams = 0;
-	last_variadic = 0;
-	expect(T_LPAREN, "'('");
-	if (cur->kind == T_KW_VOID && cur[1].kind == T_RPAREN) {
-		advance();
-	} else if (cur->kind != T_RPAREN) {
-		for (;;) {
-			if (accept(T_ELLIPSIS)) {
-				last_variadic = 1;
-				break;
-			}
-			storage = 0;
-			base = specifiers(&storage);
-			if (!base)
-				die_at(cur->line, "expected parameter type");
-			ty = declarator(base, &name);
-			if (ty->kind == TY_ARRAY)
-				ty = ptr_to(ty->base);
-			p = xalloc(sizeof *p);
-			p->name = name;
-			p->ty = ty;
-			t->next = p;
-			t = p;
-			(*nparams)++;
-			if (!accept(T_COMMA))
-				break;
-		}
-	}
-	expect(T_RPAREN, "')'");
-	return head.next;
+    head.next = NULL;
+    t = &head;
+    *nparams = 0;
+    last_variadic = 0;
+    expect(T_LPAREN, "'('");
+    if (cur->kind == T_KW_VOID && cur[1].kind == T_RPAREN) {
+        advance();
+    } else if (cur->kind != T_RPAREN) {
+        for (;;) {
+            if (accept(T_ELLIPSIS)) {
+                last_variadic = 1;
+                break;
+            }
+            storage = 0;
+            base = specifiers(&storage);
+            if (!base)
+                die_at(cur->line, "expected parameter type");
+            ty = declarator(base, &name);
+            if (ty->kind == TY_ARRAY)
+                ty = ptr_to(ty->base);
+            p = xalloc(sizeof *p);
+            p->name = name;
+            p->ty = ty;
+            t->next = p;
+            t = p;
+            (*nparams)++;
+            if (!accept(T_COMMA))
+                break;
+        }
+    }
+    expect(T_RPAREN, "')'");
+    return head.next;
 }
 
 static struct node *function(struct type *ret, char *name, int line)

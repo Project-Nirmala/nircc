@@ -11,3 +11,6 @@ Nirmala C Compiler
 -- unsigned, short, signed, size_t, static
 -- struct initializer, nested, array of struct
 -- pointer to function
+-- optimizer
+-- 'cc' driver
+-- bootstrap

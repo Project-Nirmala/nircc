@@ -1,3 +1,4 @@
+/* expect: 9 */
 #include "inc/h.h"
 
 #define BASE 5

@@ -23,14 +23,58 @@ static int cont_top;
 static int brk_stack[MAX_LOOP];
 static int cont_stack[MAX_LOOP];
 
+static char **fbuf;
+static int fcount;
+static int fcap;
+static int buffering;
+static int opt_level = 1;
+
+void gen_set_opt(int level)
+{
+	opt_level = level;
+}
+
+int gen_opt(void)
+{
+	return opt_level;
+}
+
 static void emit(const char *fmt, ...)
 {
+	char buf[1024];
 	va_list ap;
 
 	va_start(ap, fmt);
-	vfprintf(out, fmt, ap);
+	vsprintf(buf, fmt, ap);
 	va_end(ap);
-	fputc('\n', out);
+	if (!buffering) {
+		fputs(buf, out);
+		fputc('\n', out);
+		return;
+	}
+	if (fcount == fcap) {
+		fcap = fcap ? fcap * 2 : 256;
+		fbuf = realloc(fbuf, (size_t)fcap * sizeof *fbuf);
+		if (!fbuf)
+			die("out of memory");
+	}
+	fbuf[fcount++] = xstrdup(buf);
+}
+
+static void flush_func(void)
+{
+	int i;
+
+	buffering = 0;
+	if (opt_level > 0) {
+		peep_run(fbuf, fcount, out, opt_level);
+	} else {
+		for (i = 0; i < fcount; i++) {
+			fputs(fbuf[i], out);
+			fputc('\n', out);
+		}
+	}
+	fcount = 0;
 }
 
 static void push_ax(void)
@@ -524,7 +568,8 @@ static void gen_stmt(struct node *n)
 
 	switch (n->kind) {
 	case N_RETURN:
-		gen_expr(n->lhs);
+		if (n->lhs)
+			gen_expr(n->lhs);
 		epilogue();
 		return;
 	case N_DECL:
@@ -635,6 +680,7 @@ static void gen_func(struct node *fn)
 	struct node *p;
 	int i;
 
+	buffering = 1;
 	ulabels = NULL;
 	depth = 0;
 	brk_top = 0;
@@ -661,6 +707,7 @@ static void gen_func(struct node *fn)
 		gen_stmt(p);
 	emit("\tmov%c $0, %s", tg->sfx, tg->ax);
 	epilogue();
+	flush_func();
 }
 
 static void emit_item(struct node *it){

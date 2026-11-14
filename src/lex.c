@@ -174,6 +174,8 @@ struct token *lex_all(const char *src)
 		if (isdigit((unsigned char)*p)) {
 			toks[n].kind = T_NUM;
 			toks[n].ival = strtol(p, (char **)&p, 0);
+			while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L')
+				p++;
 			n++;
 			continue;
 		}

@@ -5,17 +5,34 @@
 #define MAX_INCLUDE 16
 #define MAX_EXPAND 32
 
-struct macro {
-	char *name;
-	char *value;
-	struct macro *next;
-};
-
 struct sb {
 	char *data;
 	size_t len;
 	size_t cap;
 };
+
+#define MAX_PARAMS 16
+#define MAX_INC_DIRS 16
+
+struct macro {
+	char *name;
+	char *value;
+	char *params[MAX_PARAMS];
+	int nparams;
+	int is_func;
+	int busy;
+	struct macro *next;
+};
+
+static const char *inc_dirs[MAX_INC_DIRS];
+static int ninc;
+
+void pp_add_include(const char *dir)
+{
+	if (ninc == MAX_INC_DIRS)
+		die("too many include directories");
+	inc_dirs[ninc++] = dir;
+}
 
 static struct macro *macros;
 static int inc_depth;
@@ -55,6 +72,8 @@ void pp_define(const char *name, const char *value)
 		macros = m;
 	}
 	m->value = xstrdup(value);
+	m->is_func = 0;
+	m->nparams = 0;
 }
 
 static void pp_undef(const char *name, size_t n)
@@ -69,33 +88,232 @@ static void pp_undef(const char *name, size_t n)
 		}
 }
 
+static void sb_init(struct sb *b)
+{
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+	sb_add(b, "", 0);
+}
+
+static const char *skip_str(const char *s)
+{
+	char quote;
+
+	quote = *s++;
+	while (*s && *s != quote) {
+		if (*s == '\\' && s[1])
+			s++;
+		s++;
+	}
+	return *s ? s + 1 : s;
+}
+
+static int is_id_start(char c)
+{
+	return isalpha((unsigned char)c) || c == '_';
+}
+
+static int is_id_char(char c)
+{
+	return isalnum((unsigned char)c) || c == '_';
+}
+
+static const char *ws(const char *s)
+{
+	while (*s == ' ' || *s == '\t')
+		s++;
+	return s;
+}
+
+static char *trim_dup(const char *a, const char *b)
+{
+	char *r;
+
+	while (a < b && (*a == ' ' || *a == '\t'))
+		a++;
+	while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+		b--;
+	r = xalloc((size_t)(b - a) + 1);
+	memcpy(r, a, (size_t)(b - a));
+	return r;
+}
+
+static const char *collect_args(const char *s, char **args, int *count,
+				int line)
+{
+	const char *start;
+	int level;
+	int n;
+
+	level = 1;
+	n = 0;
+	start = ++s;
+	while (*s) {
+		if (*s == '"' || *s == '\'') {
+			s = skip_str(s);
+			continue;
+		}
+		if (*s == '(') {
+			level++;
+		} else if (*s == ')' || (*s == ',' && level == 1)) {
+			if (*s == ')' && --level == 0) {
+				if (n == MAX_PARAMS)
+					die_at(line, "too many macro arguments");
+				args[n++] = trim_dup(start, s);
+				*count = n;
+				return s + 1;
+			}
+			if (*s == ',') {
+				if (n == MAX_PARAMS)
+					die_at(line, "too many macro arguments");
+				args[n++] = trim_dup(start, s);
+				start = s + 1;
+			}
+		}
+		s++;
+	}
+	die_at(line, "unterminated macro invocation");
+	return s;
+}
+
+static int param_index(struct macro *m, const char *s, size_t n)
+{
+	int i;
+
+	for (i = 0; i < m->nparams; i++)
+		if (strlen(m->params[i]) == n && strncmp(m->params[i], s, n) == 0)
+			return i;
+	return -1;
+}
+
+static void expand(const char *s, struct sb *out, int depth, int line);
+
+static void stringize(struct sb *out, const char *a)
+{
+	sb_add(out, "\"", 1);
+	while (*a) {
+		if (*a == '"' || *a == '\\')
+			sb_add(out, "\\", 1);
+		sb_add(out, a, 1);
+		a++;
+	}
+	sb_add(out, "\"", 1);
+}
+
+static void substitute(struct macro *m, char **args, struct sb *out,
+		       int depth, int line)
+{
+	const char *b;
+	const char *start;
+	const char *look;
+	struct sb tmp;
+	int i;
+	int raw;
+	int pasted;
+
+	pasted = 0;
+	b = m->value;
+	while (*b) {
+		if (*b == '"' || *b == '\'') {
+			start = b;
+			b = skip_str(b);
+			sb_add(out, start, (size_t)(b - start));
+			pasted = 0;
+		} else if (*b == '#' && b[1] == '#') {
+			while (out->len && (out->data[out->len - 1] == ' '
+			       || out->data[out->len - 1] == '\t'))
+				out->data[--out->len] = '\0';
+			b = ws(b + 2);
+			pasted = 1;
+		} else if (*b == '#') {
+			look = ws(b + 1);
+			i = is_id_start(*look) ? param_index(m, look,
+			    (size_t)(0 + strspn(look, "abcdefghijklmnopqrstuvwxyz"
+			    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"))) : -1;
+			if (i < 0) {
+				sb_add(out, b++, 1);
+			} else {
+				stringize(out, args[i]);
+				b = look + strspn(look, "abcdefghijklmnopqrstuvwxyz"
+				    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+			}
+			pasted = 0;
+		} else if (is_id_start(*b)) {
+			start = b;
+			while (is_id_char(*b))
+				b++;
+			i = param_index(m, start, (size_t)(b - start));
+			if (i < 0) {
+				sb_add(out, start, (size_t)(b - start));
+			} else {
+				look = ws(b);
+				raw = pasted || (look[0] == '#' && look[1] == '#');
+				if (raw) {
+					sb_add(out, args[i], strlen(args[i]));
+				} else {
+					sb_init(&tmp);
+					expand(args[i], &tmp, depth + 1, line);
+					sb_add(out, tmp.data, tmp.len);
+					free(tmp.data);
+				}
+			}
+			pasted = 0;
+		} else {
+			sb_add(out, b++, 1);
+			pasted = 0;
+		}
+	}
+}
+
 static void expand(const char *s, struct sb *out, int depth, int line)
 {
 	const char *start;
+	const char *p;
+	const char *end;
 	struct macro *m;
-	char quote;
+	struct sb body;
+	char *args[MAX_PARAMS];
+	int count;
 
 	while (*s) {
 		if (*s == '"' || *s == '\'') {
-			quote = *s;
-			start = s++;
-			while (*s && *s != quote) {
-				if (*s == '\\' && s[1])
-					s++;
-				s++;
-			}
-			if (*s)
-				s++;
-			sb_add(out, start, (size_t)(s - start));
-		} else if (isalpha((unsigned char)*s) || *s == '_') {
 			start = s;
-			while (isalnum((unsigned char)*s) || *s == '_')
+			s = skip_str(s);
+			sb_add(out, start, (size_t)(s - start));
+		} else if (is_id_start(*s)) {
+			start = s;
+			while (is_id_char(*s))
 				s++;
 			m = find_macro(start, (size_t)(s - start));
-			if (m && depth < MAX_EXPAND)
-				expand(m->value, out, depth + 1, line);
-			else
+			if (!m || m->busy || depth >= MAX_EXPAND) {
 				sb_add(out, start, (size_t)(s - start));
+				continue;
+			}
+			if (!m->is_func) {
+				m->busy = 1;
+				expand(m->value, out, depth + 1, line);
+				m->busy = 0;
+				continue;
+			}
+			p = ws(s);
+			if (*p != '(') {
+				sb_add(out, start, (size_t)(s - start));
+				continue;
+			}
+			end = collect_args(p, args, &count, line);
+			if (count == 1 && !args[0][0] && m->nparams == 0)
+				count = 0;
+			if (count != m->nparams)
+				die_at(line, "macro '%s' expects %d arguments",
+				       m->name, m->nparams);
+			sb_init(&body);
+			substitute(m, args, &body, depth, line);
+			m->busy = 1;
+			expand(body.data, out, depth + 1, line);
+			m->busy = 0;
+			free(body.data);
+			s = end;
 		} else {
 			sb_add(out, s, 1);
 			s++;
@@ -201,6 +419,58 @@ static int eval_if(const char *s, int line)
 	}
 }
 
+static void define_func(char *name, const char *a, int line)
+{
+	struct macro *m;
+	size_t n;
+
+	pp_define(name, "");
+	m = find_macro(name, strlen(name));
+	m->is_func = 1;
+	a = skip_ws(a);
+	while (*a && *a != ')') {
+		n = ident_len(a);
+		if (!n || m->nparams == MAX_PARAMS)
+			die_at(line, "bad macro parameter list");
+		m->params[m->nparams] = xalloc(n + 1);
+		memcpy(m->params[m->nparams++], a, n);
+		a = skip_ws(a + n);
+		if (*a == ',')
+			a = skip_ws(a + 1);
+	}
+	if (*a != ')')
+		die_at(line, "bad macro parameter list");
+	m->value = xstrdup(skip_ws(a + 1));
+}
+
+static char *find_include(const char *dir, const char *name, int angle,
+			  char **found)
+{
+	char *path;
+	FILE *f;
+	int i;
+
+	for (i = angle ? 0 : -1; i < ninc; i++) {
+		if (i < 0)
+			path = xalloc(strlen(dir) + strlen(name) + 2);
+		else
+			path = xalloc(strlen(inc_dirs[i]) + strlen(name) + 2);
+		if (i < 0) {
+			strcpy(path, dir);
+			strcat(path, name);
+		} else {
+			sprintf(path, "%s/%s", inc_dirs[i], name);
+		}
+		f = fopen(path, "rb");
+		if (f) {
+			fclose(f);
+			*found = path;
+			return read_file(path);
+		}
+	}
+	return NULL;
+}
+
 static char *dir_of(const char *path)
 {
 	char *d;
@@ -227,6 +497,7 @@ char *preprocess(const char *src, const char *path)
 	char *incpath;
 	char *incsrc;
 	char *incout;
+	char *incname;
 	char *dir;
 	char quote;
 	size_t n;
@@ -311,12 +582,12 @@ char *preprocess(const char *src, const char *path)
 				nl = ident_len(a);
 				if (!nl)
 					die_at(lineno, "macro name missing");
-				if (a[nl] == '(')
-					die_at(lineno,
-					       "function-like macros unsupported");
 				name = xalloc(nl + 1);
 				memcpy(name, a, nl);
-				pp_define(name, skip_ws(a + nl));
+				if (a[nl] == '(')
+					define_func(name, a + nl + 1, lineno);
+				else
+					pp_define(name, skip_ws(a + nl));
 			} else if (!skipping && n == 5
 				   && strncmp(q, "undef", 5) == 0) {
 				const char *a;
@@ -326,18 +597,19 @@ char *preprocess(const char *src, const char *path)
 			} else if (!skipping && n == 7
 				   && strncmp(q, "include", 7) == 0) {
 				q = skip_ws(q + 7);
-				if (*q != '"')
-					die_at(lineno, "only \"file\" includes");
-				quote = *q++;
+				if (*q != '"' && *q != '<')
+					die_at(lineno, "bad #include");
+				quote = *q++ == '<' ? '>' : '"';
 				n = 0;
 				while (q[n] && q[n] != quote)
 					n++;
-				incpath = xalloc(strlen(dir) + n + 1);
-				strcpy(incpath, dir);
-				memcpy(incpath + strlen(dir), q, n);
+				incname = xalloc(n + 1);
+				memcpy(incname, q, n);
 				if (inc_depth >= MAX_INCLUDE)
 					die_at(lineno, "include nested too deep");
-				incsrc = read_file(incpath);
+				incsrc = find_include(dir, incname, quote == '>', &incpath);
+				if (!incsrc)
+					die_at(lineno, "cannot find '%s'", incname);
 				inc_depth++;
 				incout = preprocess(incsrc, incpath);
 				inc_depth--;
