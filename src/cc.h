@@ -34,7 +34,7 @@ struct token {
 };
 
 enum type_kind {
-	TY_VOID, TY_CHAR, TY_SHORT, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT
+	TY_VOID, TY_CHAR, TY_SHORT, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FUNC
 };
 
 struct member {
@@ -55,12 +55,19 @@ struct type {
 	struct member *members;
 };
 
+struct param {
+	char *name;
+	struct type *ty;
+	struct param *next;
+};
+
 enum node_kind {
 	N_NUM, N_STR, N_VAR, N_GVAR, N_NEG, N_NOT, N_BNOT, N_BINOP, N_AND,
 	N_OR, N_ASSIGN, N_OPASSIGN, N_POSTINC, N_COND, N_COMMA, N_ADDR,
 	N_DEREF, N_MEMBER, N_CAST, N_CALL,
 	N_RETURN, N_EXPR_STMT, N_DECL, N_BLOCK, N_IF, N_WHILE, N_DO, N_FOR,
-	N_BREAK, N_CONTINUE, N_SWITCH, N_CASE, N_GOTO, N_LABEL, N_FUNC
+	N_BREAK, N_CONTINUE, N_SWITCH, N_CASE, N_GOTO, N_LABEL, N_FUNC, N_FUNCADDR,
+	N_VASTART, N_VAARG
 };
 
 struct node {
@@ -116,6 +123,8 @@ extern struct type *ty_uint;
 extern struct type *ty_ulong;
 struct type *promote(struct type *t);
 struct type *common_type(struct type *a, struct type *b);
+
+struct type *func_of(struct type *ret);
 
 void die(const char *fmt, ...);
 void die_at(int line, const char *fmt, ...);

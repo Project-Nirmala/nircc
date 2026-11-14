@@ -9,3 +9,5 @@ Nirmala C Compiler
 -- Array initializers
 -- Preprocessors
 -- unsigned, short, signed, size_t, static
+-- struct initializer, nested, array of struct
+-- pointer to function

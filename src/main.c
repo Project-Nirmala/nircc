@@ -10,13 +10,13 @@ int main(int argc, char **argv)
 	FILE *out;
 	int bits;
 	int i;
+	int only_pp;
+	char *eq;
+	char *pre;
 
 	in = NULL;
 	outpath = NULL;
 	bits = host_bits();
-	int only_pp;
-	char *eq;
-	char *pre;
 	only_pp = 0;
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)

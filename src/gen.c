@@ -252,54 +252,85 @@ static void gen_opassign(struct node *n)
 
 static void gen_call(struct node *n)
 {
-	struct node *args[MAX_ARGS];
-	struct node *a;
-	int nargs;
-	int nreg;
-	int nstack;
-	int pad;
-	int i;
+    struct node *args[MAX_ARGS];
+    struct node *a;
+    int nargs;
+    int nreg;
+    int nstack;
+    int pad;
+    int i;
 
-	nargs = 0;
-	for (a = n->body; a; a = a->next) {
-		if (nargs == MAX_ARGS)
-			die_at(n->line, "too many arguments");
-		args[nargs++] = a;
-	}
-	if (tg->bits == 64) {
-		nreg = nargs < 6 ? nargs : 6;
-		nstack = nargs - nreg;
-		pad = (depth + nstack) & 1;
-		if (pad) {
-			emit("\tsubq $8, %%rsp");
-			depth++;
-		}
-		for (i = nargs - 1; i >= 0; i--) {
-			gen_expr(args[i]);
-			push_ax();
-		}
-		for (i = 0; i < nreg; i++)
-			pop_to(argreg[i]);
-		emit("\tmovl $0, %%eax");
-		emit("\tcall %s", n->name);
-		if (nstack + pad) {
-			emit("\taddq $%d, %%rsp", 8 * (nstack + pad));
-			depth -= nstack + pad;
-		}
-		return;
-	}
-	pad = (4 - (depth + nargs) % 4) % 4;
-	if (pad) {
-		emit("\tsubl $%d, %%esp", 4 * pad);
-		depth += pad;
-	}
-	for (i = nargs - 1; i >= 0; i--) {
-		gen_expr(args[i]);
-		push_ax();
-	}
-	emit("\tcall %s", n->name);
-	emit("\taddl $%d, %%esp", 4 * (nargs + pad));
-	depth -= nargs + pad;
+    nargs = 0;
+    for (a = n->body; a; a = a->next) {
+        if (nargs == MAX_ARGS)
+            die_at(n->line, "too many arguments");
+        args[nargs++] = a;
+    }
+    if (n->lhs && tg->bits == 64) {
+        nreg = nargs < 6 ? nargs : 6;
+        nstack = nargs - nreg;
+        pad = (depth + nstack) & 1;
+        if (pad) {
+            emit("\tsubq $8, %%rsp");
+            depth++;
+        }
+        for (i = nargs - 1; i >= 0; i--) {
+            gen_expr(args[i]);
+            push_ax();
+        }
+        gen_expr(n->lhs);
+        emit("\tmovq %%rax, %%r11");
+        for (i = 0; i < nreg; i++)
+            pop_to(argreg[i]);
+        emit("\tmovl $0, %%eax");
+        emit("\tcall *%%r11");
+        if (nstack + pad) {
+            emit("\taddq $%d, %%rsp", 8 * (nstack + pad));
+            depth -= nstack + pad;
+        }
+        normalize(n->ty);
+        return;
+    }
+    if (tg->bits == 64) {
+        nreg = nargs < 6 ? nargs : 6;
+        nstack = nargs - nreg;
+        pad = (depth + nstack) & 1;
+        if (pad) {
+            emit("\tsubq $8, %%rsp");
+            depth++;
+        }
+        for (i = nargs - 1; i >= 0; i--) {
+            gen_expr(args[i]);
+            push_ax();
+        }
+        for (i = 0; i < nreg; i++)
+            pop_to(argreg[i]);
+        emit("\tmovl $0, %%eax");
+        emit("\tcall %s", n->name);
+        if (nstack + pad) {
+            emit("\taddq $%d, %%rsp", 8 * (nstack + pad));
+            depth -= nstack + pad;
+        }
+    } else {
+        pad = (4 - (depth + nargs) % 4) % 4;
+        if (pad) {
+            emit("\tsubl $%d, %%esp", 4 * pad);
+            depth += pad;
+        }
+        for (i = nargs - 1; i >= 0; i--) {
+            gen_expr(args[i]);
+            push_ax();
+        }
+        if (n->lhs) {
+            gen_expr(n->lhs);
+            emit("\tcall *%%eax");
+        } else {
+            emit("\tcall %s", n->name);
+        }
+        emit("\taddl $%d, %%esp", 4 * (nargs + pad));
+        depth -= nargs + pad;
+    }
+    normalize(n->ty);
 }
 
 static void gen_expr(struct node *n)
@@ -380,6 +411,34 @@ static void gen_expr(struct node *n)
 		gen_expr(n->lhs);
 		normalize(n->ty);
 		return;
+	case N_VASTART:
+		gen_expr(n->lhs);
+		emit("\tmovl $%ld, (%%rax)", n->ival);
+		emit("\tmovl $48, 4(%%rax)");
+		emit("\tleaq %d(%%rbp), %%rdx", n->offset);
+		emit("\tmovq %%rdx, 8(%%rax)");
+		emit("\tleaq %d(%%rbp), %%rdx", n->label);
+		emit("\tmovq %%rdx, 16(%%rax)");
+		return;
+	case N_VAARG:
+		lf = new_label();
+		le = new_label();
+		gen_expr(n->lhs);
+		emit("\tmovl (%%rax), %%ecx");
+		emit("\tcmpl $48, %%ecx");
+		emit("\tjae .L%d", lf);
+		emit("\tmovq 16(%%rax), %%rdx");
+		emit("\tmovslq %%ecx, %%rcx");
+		emit("\taddq %%rcx, %%rdx");
+		emit("\taddl $8, (%%rax)");
+		emit("\tjmp .L%d", le);
+		emit_label(lf);
+		emit("\tmovq 8(%%rax), %%rdx");
+		emit("\tleaq 8(%%rdx), %%rcx");
+		emit("\tmovq %%rcx, 8(%%rax)");
+		emit_label(le);
+		load_ax(n->ty, "(%rdx)");
+		return;
 	case N_BINOP:
 		gen_expr(n->lhs);
 		push_ax();
@@ -398,6 +457,12 @@ static void gen_expr(struct node *n)
 		else
 			gen_load_value(n);
 		return;
+    case N_FUNCADDR:
+        if (tg->bits == 64)
+            emit("\tleaq %s(%%rip), %%rax", n->name);
+        else
+            emit("\tmovl $%s, %%eax", n->name);
+        return;
 	case N_ASSIGN:
 		if (n->ty->kind == TY_STRUCT) {
 			gen_expr(n->rhs);
@@ -582,6 +647,11 @@ static void gen_func(struct node *fn)
 	emit("\tmov%c %s, %s", tg->sfx, tg->sp, tg->bp);
 	if (fn->offset)
 		emit("\tsub%c $%d, %s", tg->sfx, fn->offset, tg->sp);
+	if (tg->bits == 64 && fn->label) {
+		for (i = 0; i < 6; i++)
+			emit("\tmovq %s, %d(%%rbp)", argreg[i],
+			     fn->label + 8 * i);
+	}
 	if (tg->bits == 64) {
 		i = 0;
 		for (p = fn->lhs; p && i < 6; p = p->next, i++)

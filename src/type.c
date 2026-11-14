@@ -108,3 +108,12 @@ int is_scalar(struct type *t)
 {
 	return is_integer(t) || is_ptr(t);
 }
+
+struct type *func_of(struct type *ret)
+{
+    struct type *t;
+
+    t = make(TY_FUNC, 1, 1);
+    t->base = ret;
+    return t;
+}

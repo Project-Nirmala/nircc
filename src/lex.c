@@ -43,7 +43,7 @@ struct op {
 };
 
 static const struct op ops[] = {
-	{ "<<=", T_SHLASSIGN }, { ">>=", T_SHRASSIGN },
+	{ "<<=", T_SHLASSIGN }, { ">>=", T_SHRASSIGN }, { "...", T_ELLIPSIS },
 	{ "->", T_ARROW }, { "++", T_INC }, { "--", T_DEC },
 	{ "<<", T_SHL }, { ">>", T_SHR },
 	{ "<=", T_LE }, { ">=", T_GE }, { "==", T_EQ }, { "!=", T_NE },
