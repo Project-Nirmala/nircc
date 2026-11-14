@@ -4,3 +4,6 @@ Nirmala C Compiler
 -- if, while, for, &&, ||
 -- function, parameter, recursive
 -- global variables and literal strings
+-- struct, union, enum, typedef
+-- switch, goto, do, ++, +=, ?:
+-- Array initializers
