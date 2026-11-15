@@ -22,8 +22,14 @@ enum tok_kind {
 	T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_AMP, T_PIPE, T_CARET,
 	T_TILDE, T_BANG, T_SHL, T_SHR,
 	T_LT, T_GT, T_LE, T_GE, T_EQ, T_NE, T_ANDAND, T_OROR, T_INC, T_DEC,
-	T_KW_UNSIGNED, T_KW_SIGNED, T_KW_SHORT
+	T_KW_UNSIGNED, T_KW_SIGNED, T_KW_SHORT,
+	T_KW_FLOAT, T_KW_DOUBLE, T_KW_REGISTER, T_KW_AUTO, T_KW_INLINE,
+	T_KW_RESTRICT, T_KW_ATTRIBUTE, T_KW_EXTENSION, T_KW_ASM, T_FNUM
 };
+
+#define NUM_UNSIGNED 1
+#define NUM_LONG 2
+#define NUM_NONDEC 4
 
 struct token {
 	enum tok_kind kind;
@@ -34,13 +40,18 @@ struct token {
 };
 
 enum type_kind {
-	TY_VOID, TY_CHAR, TY_SHORT, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FUNC
+	TY_VOID, TY_CHAR, TY_SHORT, TY_INT, TY_LONG, TY_PTR, TY_ARRAY, TY_STRUCT, TY_FUNC,
+	TY_FLOAT, TY_DOUBLE
 };
+
+struct param;
 
 struct member {
 	char *name;
 	struct type *ty;
 	int offset;
+	int bit_width;
+	int bit_shift;
 	struct member *next;
 };
 
@@ -53,6 +64,9 @@ struct type {
 	long len;
 	struct type *base;
 	struct member *members;
+	struct param *params;
+	int nparams;
+	int variadic;
 };
 
 struct param {
@@ -121,6 +135,9 @@ extern struct type *ty_uchar;
 extern struct type *ty_ushort;
 extern struct type *ty_uint;
 extern struct type *ty_ulong;
+extern struct type *ty_float;
+extern struct type *ty_double;
+extern struct type *ty_ldouble;
 struct type *promote(struct type *t);
 struct type *common_type(struct type *a, struct type *b);
 
@@ -128,6 +145,8 @@ struct type *func_of(struct type *ret);
 
 void die(const char *fmt, ...);
 void die_at(int line, const char *fmt, ...);
+int lex_file_index(const char *name);
+const char *lex_file_name(int idx);
 void *xalloc(size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);

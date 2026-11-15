@@ -34,6 +34,26 @@ static const struct kw kws[] = {
 	{ "unsigned", T_KW_UNSIGNED }, 
 	{ "signed", T_KW_SIGNED }, 
 	{ "short", T_KW_SHORT },
+	{ "float", T_KW_FLOAT },
+	{ "double", T_KW_DOUBLE },
+	{ "register", T_KW_REGISTER },
+	{ "auto", T_KW_AUTO },
+	{ "inline", T_KW_INLINE },
+	{ "__inline", T_KW_INLINE },
+	{ "__inline__", T_KW_INLINE },
+	{ "__restrict", T_KW_RESTRICT },
+	{ "__restrict__", T_KW_RESTRICT },
+	{ "__const", T_KW_CONST },
+	{ "__const__", T_KW_CONST },
+	{ "__volatile", T_KW_CONST },
+	{ "__volatile__", T_KW_CONST },
+	{ "__signed", T_KW_SIGNED },
+	{ "__signed__", T_KW_SIGNED },
+	{ "__attribute", T_KW_ATTRIBUTE },
+	{ "__attribute__", T_KW_ATTRIBUTE },
+	{ "__extension__", T_KW_EXTENSION },
+	{ "__asm", T_KW_ASM },
+	{ "__asm__", T_KW_ASM },
 	{ NULL, T_EOF }
 };
 
@@ -121,6 +141,120 @@ static int escape(const char **pp, int line)
 	return v;
 }
 
+#define MAX_FILES 1024
+
+static const char *lex_files[MAX_FILES];
+static int nlex_files;
+
+int lex_file_index(const char *name)
+{
+	int i;
+
+	for (i = 0; i < nlex_files; i++)
+		if (strcmp(lex_files[i], name) == 0)
+			return i;
+	if (nlex_files == MAX_FILES)
+		return 0;
+	lex_files[nlex_files] = xstrdup(name);
+	return nlex_files++;
+}
+
+const char *lex_file_name(int idx)
+{
+	if (idx <= 0 || idx >= nlex_files)
+		return cur_file;
+	return lex_files[idx];
+}
+
+static const char *line_marker(const char *p, int *line)
+{
+	char name[512];
+	int n;
+	int num;
+
+	p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	num = 0;
+	while (isdigit((unsigned char)*p))
+		num = num * 10 + (*p++ - '0');
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '"') {
+		p++;
+		n = 0;
+		while (*p && *p != '"' && *p != '\n') {
+			if (*p == '\\' && p[1])
+				p++;
+			if (n < (int)sizeof name - 1)
+				name[n++] = *p;
+			p++;
+		}
+		name[n] = '\0';
+		if (*p == '"')
+			p++;
+		*line = (lex_file_index(name) << 20) | (num - 1);
+	} else {
+		*line = (*line & ~0xFFFFF) | (num - 1);
+	}
+	while (*p && *p != '\n')
+		p++;
+	return p;
+}
+
+static int is_float_literal(const char *p)
+{
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+		return 0;
+	while (isdigit((unsigned char)*p))
+		p++;
+	if (*p == '.')
+		return 1;
+	return *p == 'e' || *p == 'E';
+}
+
+static long lex_int(const char **pp, int *flags)
+{
+	const char *p;
+	unsigned long v;
+	int base;
+	int d;
+
+	p = *pp;
+	v = 0;
+	base = 10;
+	*flags = 0;
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16;
+		p += 2;
+		*flags |= NUM_NONDEC;
+	} else if (p[0] == '0') {
+		base = 8;
+		*flags |= NUM_NONDEC;
+	}
+	for (;;) {
+		if (isdigit((unsigned char)*p))
+			d = *p - '0';
+		else if (base == 16 && isxdigit((unsigned char)*p))
+			d = tolower((unsigned char)*p) - 'a' + 10;
+		else
+			break;
+		v = v * (unsigned long)base + (unsigned long)d;
+		p++;
+	}
+	for (;;) {
+		if (*p == 'u' || *p == 'U')
+			*flags |= NUM_UNSIGNED;
+		else if (*p == 'l' || *p == 'L')
+			*flags |= NUM_LONG;
+		else
+			break;
+		p++;
+	}
+	*pp = p;
+	return (long)v;
+}
+
 struct token *lex_all(const char *src)
 {
 	struct token *toks;
@@ -131,7 +265,12 @@ struct token *lex_all(const char *src)
 	int line;
 	int i;
 	size_t len;
+	int bol;
+	int flags;
 
+	nlex_files = 0;
+	lex_file_index(cur_file);
+	bol = 1;
 	cap = 64;
 	n = 0;
 	toks = xalloc(cap * sizeof *toks);
@@ -140,9 +279,15 @@ struct token *lex_all(const char *src)
 	
 	for (;;) {
 		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-			if (*p == '\n')
+			if (*p == '\n') {
 				line++;
+				bol = 1;
+			}
 			p++;
+		}
+		if (bol && *p == '#') {
+			p = line_marker(p, &line);
+			continue;
 		}
 		if (p[0] == '/' && p[1] == '*') {
 			p += 2;
@@ -171,14 +316,31 @@ struct token *lex_all(const char *src)
 			toks[n++].kind = T_EOF;
 			return toks;
 		}
-		if (isdigit((unsigned char)*p)) {
+		bol = 0;
+		if (isdigit((unsigned char)*p)
+		    || (*p == '.' && isdigit((unsigned char)p[1]))) {
+			if (*p == '.' || is_float_literal(p)) {
+				start = p;
+				while (isalnum((unsigned char)*p) || *p == '.'
+				    || ((*p == '+' || *p == '-')
+				    && (p[-1] == 'e' || p[-1] == 'E')))
+					p++;
+				toks[n].kind = T_FNUM;
+				toks[n].text = xstrndup(start,
+							(size_t)(p - start));
+				n++;
+				continue;
+			}
 			toks[n].kind = T_NUM;
-			toks[n].ival = strtol(p, (char **)&p, 0);
-			while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L')
-				p++;
+			toks[n].ival = lex_int(&p, &flags);
+			toks[n].len = flags;
 			n++;
 			continue;
 		}
+		if (*p == 'L' && p[1] == '"')
+			die_at(line, "wide string literals are not supported");
+		if (*p == 'L' && p[1] == '\'')
+			p++;
 		if (is_ident_start((unsigned char)*p)) {
 			start = p;
 			while (is_ident_char((unsigned char)*p))

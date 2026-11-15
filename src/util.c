@@ -29,7 +29,8 @@ void die_at(int line, const char *fmt, ...)
 {
 	va_list ap;
 
-	fprintf(stderr, "%s:%d: error: ", cur_file, line);
+	fprintf(stderr, "%s:%d: error: ", lex_file_name(line >> 20),
+		line & 0xFFFFF);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);

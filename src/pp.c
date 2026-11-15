@@ -36,6 +36,7 @@ void pp_add_include(const char *dir)
 
 static struct macro *macros;
 static int inc_depth;
+static const char *pp_file = "<input>";
 
 static void sb_add(struct sb *b, const char *s, size_t n)
 {
@@ -285,6 +286,19 @@ static void expand(const char *s, struct sb *out, int depth, int line)
 			start = s;
 			while (is_id_char(*s))
 				s++;
+			if (s - start == 8
+			    && strncmp(start, "__LINE__", 8) == 0) {
+				char num[16];
+
+				sprintf(num, "%d", line);
+				sb_add(out, num, strlen(num));
+				continue;
+			}
+			if (s - start == 8
+			    && strncmp(start, "__FILE__", 8) == 0) {
+				stringize(out, pp_file);
+				continue;
+			}
 			m = find_macro(start, (size_t)(s - start));
 			if (!m || m->busy || depth >= MAX_EXPAND) {
 				sb_add(out, start, (size_t)(s - start));
@@ -379,17 +393,286 @@ static size_t ident_len(const char *s)
 	return n;
 }
 
+struct ev {
+	const char *p;
+	int line;
+	int noeval;
+};
+
+static long ev_cond(struct ev *e);
+
+static void ev_ws(struct ev *e)
+{
+	while (*e->p == ' ' || *e->p == '\t')
+		e->p++;
+}
+
+static long ev_char(struct ev *e)
+{
+	long v;
+	int n;
+
+	e->p++;
+	if (*e->p != '\\') {
+		v = (signed char)*e->p;
+		e->p++;
+	} else {
+		e->p++;
+		switch (*e->p) {
+		case 'n': v = 10; e->p++; break;
+		case 't': v = 9; e->p++; break;
+		case 'r': v = 13; e->p++; break;
+		case 'a': v = 7; e->p++; break;
+		case 'b': v = 8; e->p++; break;
+		case 'f': v = 12; e->p++; break;
+		case 'v': v = 11; e->p++; break;
+		case 'x':
+			e->p++;
+			v = 0;
+			while (isxdigit((unsigned char)*e->p)) {
+				v = v * 16 + (isdigit((unsigned char)*e->p)
+				    ? *e->p - '0'
+				    : tolower((unsigned char)*e->p) - 'a' + 10);
+				e->p++;
+			}
+			break;
+		default:
+			if (*e->p >= '0' && *e->p <= '7') {
+				v = 0;
+				for (n = 0; n < 3 && *e->p >= '0'
+				    && *e->p <= '7'; n++)
+					v = v * 8 + (*e->p++ - '0');
+			} else {
+				v = (signed char)*e->p;
+				e->p++;
+			}
+			break;
+		}
+	}
+	if (*e->p != '\'')
+		die_at(e->line, "bad character constant in #if");
+	e->p++;
+	return v;
+}
+
+static long ev_number(struct ev *e)
+{
+	unsigned long v;
+	int base;
+	int d;
+
+	v = 0;
+	base = 10;
+	if (e->p[0] == '0' && (e->p[1] == 'x' || e->p[1] == 'X')) {
+		base = 16;
+		e->p += 2;
+	} else if (e->p[0] == '0') {
+		base = 8;
+	}
+	for (;;) {
+		if (isdigit((unsigned char)*e->p))
+			d = *e->p - '0';
+		else if (base == 16 && isxdigit((unsigned char)*e->p))
+			d = tolower((unsigned char)*e->p) - 'a' + 10;
+		else
+			break;
+		if (d >= base)
+			die_at(e->line, "bad number in #if");
+		v = v * (unsigned long)base + (unsigned long)d;
+		e->p++;
+	}
+	while (*e->p == 'u' || *e->p == 'U' || *e->p == 'l' || *e->p == 'L')
+		e->p++;
+	return (long)v;
+}
+
+static long ev_unary(struct ev *e)
+{
+	long v;
+	int depth;
+
+	ev_ws(e);
+	switch (*e->p) {
+	case '!':
+		e->p++;
+		return !ev_unary(e);
+	case '~':
+		e->p++;
+		return ~ev_unary(e);
+	case '-':
+		e->p++;
+		return -ev_unary(e);
+	case '+':
+		e->p++;
+		return ev_unary(e);
+	case '(':
+		e->p++;
+		v = ev_cond(e);
+		ev_ws(e);
+		if (*e->p != ')')
+			die_at(e->line, "missing ')' in #if");
+		e->p++;
+		return v;
+	case '\'':
+		return ev_char(e);
+	default:
+		break;
+	}
+	if (*e->p == 'L' && e->p[1] == '\'') {
+		e->p++;
+		return ev_char(e);
+	}
+	if (isdigit((unsigned char)*e->p))
+		return ev_number(e);
+	if (is_id_start(*e->p)) {
+		while (is_id_char(*e->p))
+			e->p++;
+		ev_ws(e);
+		if (*e->p == '(') {
+			depth = 0;
+			do {
+				if (*e->p == '(')
+					depth++;
+				else if (*e->p == ')')
+					depth--;
+				e->p++;
+			} while (*e->p && depth > 0);
+		}
+		return 0;
+	}
+	die_at(e->line, "bad expression in #if");
+	return 0;
+}
+
+enum { EV_MUL = 1, EV_DIV, EV_MOD, EV_ADD, EV_SUB, EV_SHL, EV_SHR, EV_LT,
+       EV_GT, EV_LE, EV_GE, EV_EQ, EV_NE, EV_AND, EV_XOR, EV_OR, EV_LAND,
+       EV_LOR };
+
+static int ev_op(const char *p, int *len, int *op)
+{
+	*len = 2;
+	if (p[0] == '<' && p[1] == '<') { *op = EV_SHL; return 8; }
+	if (p[0] == '>' && p[1] == '>') { *op = EV_SHR; return 8; }
+	if (p[0] == '<' && p[1] == '=') { *op = EV_LE; return 7; }
+	if (p[0] == '>' && p[1] == '=') { *op = EV_GE; return 7; }
+	if (p[0] == '=' && p[1] == '=') { *op = EV_EQ; return 6; }
+	if (p[0] == '!' && p[1] == '=') { *op = EV_NE; return 6; }
+	if (p[0] == '&' && p[1] == '&') { *op = EV_LAND; return 2; }
+	if (p[0] == '|' && p[1] == '|') { *op = EV_LOR; return 1; }
+	*len = 1;
+	switch (p[0]) {
+	case '*': *op = EV_MUL; return 10;
+	case '/': *op = EV_DIV; return 10;
+	case '%': *op = EV_MOD; return 10;
+	case '+': *op = EV_ADD; return 9;
+	case '-': *op = EV_SUB; return 9;
+	case '<': *op = EV_LT; return 7;
+	case '>': *op = EV_GT; return 7;
+	case '&': *op = EV_AND; return 5;
+	case '^': *op = EV_XOR; return 4;
+	case '|': *op = EV_OR; return 3;
+	default: break;
+	}
+	return 0;
+}
+
+static long ev_binary(struct ev *e, int min_prec)
+{
+	long l;
+	long r;
+	int prec;
+	int len;
+	int op;
+
+	l = ev_unary(e);
+	for (;;) {
+		ev_ws(e);
+		prec = ev_op(e->p, &len, &op);
+		if (prec == 0 || prec < min_prec)
+			return l;
+		e->p += len;
+		if (op == EV_LAND || op == EV_LOR) {
+			int skip;
+
+			skip = op == EV_LAND ? l == 0 : l != 0;
+			if (skip)
+				e->noeval++;
+			r = ev_binary(e, prec + 1);
+			if (skip)
+				e->noeval--;
+			l = op == EV_LAND ? (l && r) : (l || r);
+			continue;
+		}
+		r = ev_binary(e, prec + 1);
+		switch (op) {
+		case EV_MUL: l = l * r; break;
+		case EV_DIV:
+		case EV_MOD:
+			if (r == 0) {
+				if (!e->noeval)
+					die_at(e->line,
+					       "division by zero in #if");
+				l = 0;
+			} else {
+				l = op == EV_DIV ? l / r : l % r;
+			}
+			break;
+		case EV_ADD: l = l + r; break;
+		case EV_SUB: l = l - r; break;
+		case EV_SHL: l = l << r; break;
+		case EV_SHR: l = l >> r; break;
+		case EV_LT: l = l < r; break;
+		case EV_GT: l = l > r; break;
+		case EV_LE: l = l <= r; break;
+		case EV_GE: l = l >= r; break;
+		case EV_EQ: l = l == r; break;
+		case EV_NE: l = l != r; break;
+		case EV_AND: l = l & r; break;
+		case EV_XOR: l = l ^ r; break;
+		default: l = l | r; break;
+		}
+	}
+}
+
+static long ev_cond(struct ev *e)
+{
+	long c;
+	long a;
+	long b;
+
+	c = ev_binary(e, 1);
+	ev_ws(e);
+	if (*e->p != '?')
+		return c;
+	e->p++;
+	if (c == 0)
+		e->noeval++;
+	a = ev_cond(e);
+	if (c == 0)
+		e->noeval--;
+	ev_ws(e);
+	if (*e->p != ':')
+		die_at(e->line, "missing ':' in #if");
+	e->p++;
+	if (c != 0)
+		e->noeval++;
+	b = ev_cond(e);
+	if (c != 0)
+		e->noeval--;
+	return c ? a : b;
+}
+
 static int eval_if(const char *s, int line)
 {
 	struct sb b;
+	struct sb x;
+	struct ev e;
 	const char *p;
 	size_t n;
 	int paren;
+	long v;
 
-	b.data = NULL;
-	b.len = 0;
-	b.cap = 0;
-	sb_add(&b, "", 0);
+	sb_init(&b);
 	p = skip_ws(s);
 	while (*p) {
 		if (strncmp(p, "defined", 7) == 0 && !isalnum((unsigned char)p[7])
@@ -399,24 +682,30 @@ static int eval_if(const char *s, int line)
 			if (paren)
 				p = skip_ws(p + 1);
 			n = ident_len(p);
-			sb_add(&b, find_macro(p, n) ? "1" : "0", 1);
+			sb_add(&b, find_macro(p, n) ? " 1 " : " 0 ", 3);
 			p = skip_ws(p + n);
 			if (paren && *p == ')')
 				p++;
+		} else if (is_id_start(*p)) {
+			n = ident_len(p);
+			sb_add(&b, p, n);
+			p += n;
 		} else {
 			sb_add(&b, p++, 1);
 		}
 	}
-	{
-		struct sb e;
-
-		e.data = NULL;
-		e.len = 0;
-		e.cap = 0;
-		sb_add(&e, "", 0);
-		expand(b.data, &e, 0, line);
-		return strtol(skip_ws(e.data), NULL, 0) != 0;
-	}
+	sb_init(&x);
+	expand(b.data, &x, 0, line);
+	e.p = x.data;
+	e.line = line;
+	e.noeval = 0;
+	v = ev_cond(&e);
+	ev_ws(&e);
+	if (*e.p)
+		die_at(line, "extra tokens in #if expression");
+	free(b.data);
+	free(x.data);
+	return v != 0;
 }
 
 static void define_func(char *name, const char *a, int line)
@@ -485,6 +774,67 @@ static char *dir_of(const char *path)
 	return d;
 }
 
+static int call_open(const char *s)
+{
+	struct macro *m;
+	const char *start;
+	const char *p;
+	int depth;
+
+	while (*s) {
+		if (*s == '"' || *s == '\'') {
+			s = skip_str(s);
+			continue;
+		}
+		if (!is_id_start(*s)) {
+			s++;
+			continue;
+		}
+		start = s;
+		while (is_id_char(*s))
+			s++;
+		m = find_macro(start, (size_t)(s - start));
+		if (!m || !m->is_func)
+			continue;
+		p = ws(s);
+		if (*p != '(')
+			continue;
+		depth = 0;
+		while (*p) {
+			if (*p == '"' || *p == '\'') {
+				p = skip_str(p);
+				continue;
+			}
+			if (*p == '(')
+				depth++;
+			else if (*p == ')' && --depth == 0)
+				break;
+			p++;
+		}
+		if (depth > 0)
+			return 1;
+		s = *p ? p + 1 : p;
+	}
+	return 0;
+}
+
+static void line_marker(struct sb *out, int line, const char *path)
+{
+	char num[24];
+
+	sb_add(out, "# ", 2);
+	sprintf(num, "%d", line);
+	sb_add(out, num, strlen(num));
+	sb_add(out, " \"", 2);
+	while (*path) {
+		if (*path == '"' || *path == '\\')
+			sb_add(out, "\\", 1);
+		sb_add(out, path, 1);
+		path++;
+	}
+	sb_add(out, "\"\n", 2);
+}
+
 char *preprocess(const char *src, const char *path)
 {
 	struct sb out;
@@ -506,6 +856,9 @@ char *preprocess(const char *src, const char *path)
 	int top;
 	int lineno;
 	int skipping;
+	int extra;
+	const char *saved_file;
+	const char *saved_cur;
 
 	out.data = NULL;
 	out.len = 0;
@@ -515,6 +868,10 @@ char *preprocess(const char *src, const char *path)
 		pp_define("__STDC__", "1");
 		pp_define(tg->bits == 64 ? "__x86_64__" : "__i386__", "1");
 	}
+	saved_file = pp_file;
+	saved_cur = cur_file;
+	pp_file = path;
+	cur_file = path;
 	text = strip(src);
 	dir = dir_of(path);
 	top = 0;
@@ -597,6 +954,11 @@ char *preprocess(const char *src, const char *path)
 			} else if (!skipping && n == 7
 				   && strncmp(q, "include", 7) == 0) {
 				q = skip_ws(q + 7);
+				if (*q != '"' && *q != '<') {
+					sb_init(&tmp);
+					expand(q, &tmp, 0, lineno);
+					q = skip_ws(tmp.data);
+				}
 				if (*q != '"' && *q != '<')
 					die_at(lineno, "bad #include");
 				quote = *q++ == '<' ? '>' : '"';
@@ -611,15 +973,30 @@ char *preprocess(const char *src, const char *path)
 				if (!incsrc)
 					die_at(lineno, "cannot find '%s'", incname);
 				inc_depth++;
+				line_marker(&out, 1, incpath);
 				incout = preprocess(incsrc, incpath);
 				inc_depth--;
 				free(incsrc);
 				sb_add(&out, incout, strlen(incout));
+				line_marker(&out, lineno, path);
 			} else if (!skipping && n == 5
 				   && strncmp(q, "error", 5) == 0) {
 				die_at(lineno, "#error %s", skip_ws(q + 5));
 			}
 		} else if (!skipping) {
+			extra = 0;
+			while (*eol && call_open(line.data)) {
+				const char *nx;
+
+				nx = eol + 1;
+				eol = strchr(nx, '\n');
+				if (!eol)
+					eol = nx + strlen(nx);
+				sb_add(&line, " ", 1);
+				sb_add(&line, nx, (size_t)(eol - nx));
+				extra++;
+			}
+			lineno += extra;
 			tmp.data = NULL;
 			tmp.len = 0;
 			tmp.cap = 0;
@@ -627,6 +1004,8 @@ char *preprocess(const char *src, const char *path)
 			expand(line.data, &tmp, 0, lineno);
 			sb_add(&out, tmp.data, tmp.len);
 			free(tmp.data);
+			while (extra-- > 0)
+				sb_add(&out, "\n", 1);
 		}
 		sb_add(&out, "\n", 1);
 		free(line.data);
@@ -634,5 +1013,7 @@ char *preprocess(const char *src, const char *path)
 	}
 	if (top != 0)
 		die_at(lineno, "unterminated #if");
+	pp_file = saved_file;
+	cur_file = saved_cur;
 	return out.data;
 }

@@ -14,3 +14,7 @@ Nirmala C Compiler
 -- optimizer
 -- 'cc' driver
 -- bootstrap
+
+-Build:
+run `make` to compile the compiler and driver
+run `make clean` to clean the build artifacts

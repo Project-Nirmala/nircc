@@ -9,6 +9,9 @@ struct type *ty_uchar;
 struct type *ty_ushort; 
 struct type *ty_uint; 
 struct type *ty_ulong;
+struct type *ty_float;
+struct type *ty_double;
+struct type *ty_ldouble;
 
 static struct type *make(enum type_kind kind, int size, int align)
 {
@@ -36,6 +39,10 @@ void types_init(void)
     ty_uint->is_unsigned = 1;
     ty_ulong = make(TY_LONG, tg->word, tg->word);
     ty_ulong->is_unsigned = 1;
+    ty_float = make(TY_FLOAT, 4, 4);
+    ty_double = make(TY_DOUBLE, 8, tg->bits == 64 ? 8 : 4);
+    ty_ldouble = make(TY_DOUBLE, tg->bits == 64 ? 16 : 12,
+                      tg->bits == 64 ? 16 : 4);
 }
 
 struct type *promote(struct type *t)
@@ -115,5 +122,6 @@ struct type *func_of(struct type *ret)
 
     t = make(TY_FUNC, 1, 1);
     t->base = ret;
+    t->nparams = -1;
     return t;
 }
