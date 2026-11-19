@@ -24,7 +24,8 @@ enum tok_kind {
 	T_LT, T_GT, T_LE, T_GE, T_EQ, T_NE, T_ANDAND, T_OROR, T_INC, T_DEC,
 	T_KW_UNSIGNED, T_KW_SIGNED, T_KW_SHORT,
 	T_KW_FLOAT, T_KW_DOUBLE, T_KW_REGISTER, T_KW_AUTO, T_KW_INLINE,
-	T_KW_RESTRICT, T_KW_ATTRIBUTE, T_KW_EXTENSION, T_KW_ASM, T_FNUM
+	T_KW_RESTRICT, T_KW_ATTRIBUTE, T_KW_EXTENSION, T_KW_ASM, T_FNUM,
+	T_KW_BOOL
 };
 
 #define NUM_UNSIGNED 1
@@ -61,6 +62,7 @@ struct type {
 	int align;
 	int is_union;
 	int is_unsigned;
+	int is_bool;
 	long len;
 	struct type *base;
 	struct member *members;
@@ -131,6 +133,7 @@ extern struct node *g_globals;
 extern struct node *g_strings;
 
 extern struct type *ty_short;
+extern struct type *ty_bool;
 extern struct type *ty_uchar;
 extern struct type *ty_ushort;
 extern struct type *ty_uint;
@@ -154,6 +157,7 @@ char *read_file(const char *path);
 
 char *preprocess(const char *src, const char *path);
 void pp_define(const char *name, const char *value);
+void pp_undef_name(const char *name);
 void pp_add_include(const char *dir);
 void gen_set_opt(int level);
 int gen_opt(void);
@@ -177,5 +181,6 @@ int align_to(int n, int a);
 int is_integer(struct type *t);
 int is_ptr(struct type *t);
 int is_scalar(struct type *t);
+int is_fp(struct type *t);
 
 #endif

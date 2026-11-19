@@ -5,8 +5,8 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-#define MAX_ARGS 256
-#define MAX_FILES 64
+#define MAX_ARGS 1024
+#define MAX_FILES 4096
 
 struct opts {
     char *inputs[MAX_FILES];
@@ -21,6 +21,7 @@ struct opts {
     int stop_c;
     int only_pp;
     int save_temps;
+    int sysinc;
 };
 
 static char *self_dir;
@@ -122,33 +123,69 @@ static char *make_temp(const char *suffix, int save)
     return name;
 }
 
+static int starts(const char *s, const char *pre)
+{
+    return strncmp(s, pre, strlen(pre)) == 0;
+}
+
+static int ignored_with_arg(const char *a)
+{
+    return strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0
+        || strcmp(a, "-MQ") == 0 || strcmp(a, "-include") == 0
+        || strcmp(a, "-x") == 0 || strcmp(a, "-aux-info") == 0;
+}
+
 static void parse_args(int argc, char **argv, struct opts *o)
 {
     int i;
+    const char *a;
 
     o->bits = (int)sizeof(void *) * 8;
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
+        a = argv[i];
+        if (strcmp(a, "-o") == 0 && i + 1 < argc)
             o->out = argv[++i];
-        else if (strcmp(argv[i], "-S") == 0)
+        else if (strcmp(a, "-S") == 0)
             o->stop_s = 1;
-        else if (strcmp(argv[i], "-c") == 0)
+        else if (strcmp(a, "-c") == 0)
             o->stop_c = 1;
-        else if (strcmp(argv[i], "-E") == 0)
+        else if (strcmp(a, "-E") == 0)
             o->only_pp = 1;
-        else if (strcmp(argv[i], "-save-temps") == 0)
+        else if (strcmp(a, "-save-temps") == 0)
             o->save_temps = 1;
-        else if (strcmp(argv[i], "-m32") == 0)
+        else if (strcmp(a, "-system-headers") == 0)
+            o->sysinc = 1;
+        else if (strcmp(a, "-m32") == 0)
             o->bits = 32;
-        else if (strcmp(argv[i], "-m64") == 0)
+        else if (strcmp(a, "-m64") == 0)
             o->bits = 64;
-        else if (strncmp(argv[i], "-D", 2) == 0
-             || strncmp(argv[i], "-I", 2) == 0
-             || strncmp(argv[i], "-O", 2) == 0)
-            o->cc1_flags[o->ncc1++] = argv[i];
-        else if (argv[i][0] == '-')
+        else if (ignored_with_arg(a)) {
+            i++;
+        } else if (starts(a, "-std=") || (starts(a, "-W")
+                   && !starts(a, "-Wl,"))
+                || starts(a, "-f") || starts(a, "-M")
+                || starts(a, "-g") || strcmp(a, "-pipe") == 0
+                || strcmp(a, "-pedantic") == 0 || starts(a, "-march=")
+                || starts(a, "-mtune=") || starts(a, "-m")
+                || strcmp(a, "-ansi") == 0 || strcmp(a, "-w") == 0) {
+            continue;
+        } else if (starts(a, "-D") || starts(a, "-U")
+                   || starts(a, "-I") || starts(a, "-O")) {
+            if (a[2] == '\0' && i + 1 < argc && a[1] != 'O') {
+                char *m = malloc(strlen(argv[i + 1]) + 3);
+                sprintf(m, "%s%s", a, argv[i + 1]);
+                o->cc1_flags[o->ncc1++] = m;
+                i++;
+            } else {
+                o->cc1_flags[o->ncc1++] = argv[i];
+            }
+        } else if (strcmp(a, "-isystem") == 0 && i + 1 < argc) {
+            char *flag = malloc(strlen(argv[i + 1]) + 3);
+            sprintf(flag, "-I%s", argv[++i]);
+            o->cc1_flags[o->ncc1++] = flag;
+        } else if (a[0] == '-' && a[1] != '\0') {
             o->ld_flags[o->nld++] = argv[i];
-        else if (o->ninputs < MAX_FILES)
+        } else if (o->ninputs < MAX_FILES)
             o->inputs[o->ninputs++] = argv[i];
     }
     if (!o->ninputs)
@@ -166,10 +203,16 @@ static char *compile_c(struct opts *o, const char *in, const char *asm_out)
     n = 0;
     argv[n++] = join(self_dir, "nircc");
     argv[n++] = bits;
-    argv[n] = malloc(strlen(self_dir) + 16);
-    sprintf(argv[n++], "-I%s/include", self_dir);
     for (i = 0; i < o->ncc1; i++)
         argv[n++] = o->cc1_flags[i];
+    if (o->sysinc) {
+        argv[n++] = "-I/usr/local/include";
+        argv[n++] = o->bits == 32 ? "-I/usr/include/i386-linux-gnu"
+                                  : "-I/usr/include/x86_64-linux-gnu";
+        argv[n++] = "-I/usr/include";
+    }
+    argv[n] = malloc(strlen(self_dir) + 16);
+    sprintf(argv[n++], "-I%s/include", self_dir);
     if (o->only_pp)
         argv[n++] = "-E";
     argv[n++] = "-o";
@@ -232,7 +275,15 @@ int main(int argc, char **argv)
     nobj = 0;
     for (i = 0; i < o.ninputs; i++) {
         ext = ext_of(o.inputs[i]);
-        if (strcmp(ext, ".o") == 0) {
+        if (strcmp(ext, ".h") == 0) {
+            if (o.stop_c && o.out) {
+                FILE *f = fopen(o.out, "w");
+                if (f)
+                    fclose(f);
+            }
+            continue;
+        }
+        if (strcmp(ext, ".o") == 0 || strcmp(ext, ".a") == 0) {
             objs[nobj++] = o.inputs[i];
             continue;
         }

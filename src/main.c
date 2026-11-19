@@ -32,6 +32,8 @@ int main(int argc, char **argv)
                 pp_define(argv[i] + 2, "1");
             }
         }
+		else if (strncmp(argv[i], "-U", 2) == 0)
+			pp_undef_name(argv[i] + 2);
 		else if (strcmp(argv[i], "-O0") == 0)
 			gen_set_opt(0);
 		else if (strcmp(argv[i], "-O1") == 0 || strcmp(argv[i], "-O") == 0)
