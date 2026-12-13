@@ -1,5 +1,3 @@
-/* expect: 55 */
-/* function test */
 int puts(char *s);
 
 int fib(int n) {

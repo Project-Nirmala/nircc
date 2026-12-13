@@ -3,10 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 
-#define MAX_ARGS 1024
-#define MAX_FILES 4096
+#ifndef R_OK
+#define R_OK 4
+#endif
+
+#define MAX_ARGS 256
+#define MAX_FILES 64
 
 struct opts {
     char *inputs[MAX_FILES];
@@ -21,7 +26,8 @@ struct opts {
     int stop_c;
     int only_pp;
     int save_temps;
-    int sysinc;
+    char *lang;
+    char *langs[MAX_FILES];
 };
 
 static char *self_dir;
@@ -111,85 +117,234 @@ static char *make_temp(const char *suffix, int save)
 {
     char *name;
     int fd;
+    int tries;
+    static int counter;
 
     if (save)
         return swap_ext("a", suffix);
-    name = strdup("/tmp/ccXXXXXX");
-    fd = mkstemp(name);
-    if (fd < 0)
-        fail("cannot create temporary file", name);
-    close(fd);
-    temps[ntemps++] = name;
+    name = malloc(64 + strlen(suffix));
+    for (tries = 0; tries < 100; tries++) {
+        sprintf(name, "/tmp/cc%d_%d%s", (int)getpid(), counter++, suffix);
+        fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) {
+            close(fd);
+            temps[ntemps++] = name;
+            return name;
+        }
+    }
+    fail("cannot create temporary file", name);
     return name;
 }
 
-static int starts(const char *s, const char *pre)
+#ifdef NIRCC_GCC_COMPAT
+static int has_prefix(const char *s, const char *p)
 {
-    return strncmp(s, pre, strlen(pre)) == 0;
+    return strncmp(s, p, strlen(p)) == 0;
 }
 
-static int ignored_with_arg(const char *a)
+static int gcc_flag(int argc, char **argv, int *pi, struct opts *o)
 {
-    return strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0
-        || strcmp(a, "-MQ") == 0 || strcmp(a, "-include") == 0
-        || strcmp(a, "-x") == 0 || strcmp(a, "-aux-info") == 0;
+    char *a;
+    char *p;
+    char *q;
+    int i;
+
+    i = *pi;
+    a = argv[i];
+    if (strcmp(a, "-pipe") == 0 || strcmp(a, "-w") == 0
+        || strcmp(a, "-ansi") == 0 || strcmp(a, "-v") == 0
+        || strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0
+        || strcmp(a, "-MP") == 0 || strcmp(a, "-M") == 0
+        || strcmp(a, "-MM") == 0 || strcmp(a, "-nostdinc") == 0
+        || strcmp(a, "-trigraphs") == 0 || strcmp(a, "-undef") == 0)
+        return 1;
+    if (has_prefix(a, "-std=")
+        || (has_prefix(a, "-W") && !has_prefix(a, "-Wl,")
+        && !has_prefix(a, "-Wa,") && !has_prefix(a, "-Wp,"))
+        || has_prefix(a, "-pedantic") || has_prefix(a, "-g")
+        || has_prefix(a, "-f") || has_prefix(a, "-march=")
+        || has_prefix(a, "-mtune=") || has_prefix(a, "-mcpu=")
+        || has_prefix(a, "-msse") || has_prefix(a, "-mno-")
+        || has_prefix(a, "-mfpmath=") || has_prefix(a, "-mavx")
+        || has_prefix(a, "-Wp,"))
+        return 1;
+    if ((strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0
+         || strcmp(a, "-MQ") == 0 || strcmp(a, "-aux-info") == 0)
+        && i + 1 < argc) {
+        *pi = i + 1;
+        return 1;
+    }
+    if ((strcmp(a, "-isystem") == 0 || strcmp(a, "-idirafter") == 0
+         || strcmp(a, "-iquote") == 0) && i + 1 < argc) {
+        o->cc1_flags[o->ncc1++] = a;
+        o->cc1_flags[o->ncc1++] = argv[i + 1];
+        *pi = i + 1;
+        return 1;
+    }
+    if (has_prefix(a, "-isystem") || has_prefix(a, "-idirafter")) {
+        o->cc1_flags[o->ncc1++] = a;
+        return 1;
+    }
+    if (strcmp(a, "-x") == 0 && i + 1 < argc) {
+        o->lang = strcmp(argv[i + 1], "none") == 0 ? NULL : argv[i + 1];
+        *pi = i + 1;
+        return 1;
+    }
+    if (has_prefix(a, "-x") && a[2]) {
+        o->lang = strcmp(a + 2, "none") == 0 ? NULL : a + 2;
+        return 1;
+    }
+    if (has_prefix(a, "-Wa,"))
+        return 1;
+    if (has_prefix(a, "-Wl,")) {
+        p = strdup(a + 4);
+        while (p && *p) {
+            q = strchr(p, ',');
+            if (q)
+                *q = '\0';
+            o->ld_flags[o->nld++] = p;
+            if (!q)
+                break;
+            p = q + 1;
+        }
+        return 1;
+    }
+    if (strcmp(a, "-pthread") == 0 || strcmp(a, "-shared") == 0
+        || strcmp(a, "-static") == 0 || strcmp(a, "-rdynamic") == 0
+        || strcmp(a, "-nostdlib") == 0 || strcmp(a, "-nodefaultlibs") == 0
+        || strcmp(a, "-nostartfiles") == 0 || strcmp(a, "-s") == 0
+        || strcmp(a, "-pie") == 0 || strcmp(a, "-no-pie") == 0
+        || strcmp(a, "-static-pie") == 0 || strcmp(a, "-symbolic") == 0) {
+        o->ld_flags[o->nld++] = a;
+        return 1;
+    }
+    if ((strcmp(a, "-Xlinker") == 0 || strcmp(a, "-u") == 0
+         || strcmp(a, "-T") == 0) && i + 1 < argc) {
+        o->ld_flags[o->nld++] = a;
+        o->ld_flags[o->nld++] = argv[i + 1];
+        *pi = i + 1;
+        return 1;
+    }
+    if (strcmp(a, "-dumpmachine") == 0) {
+        puts(o->bits == 32 ? "i386-nirmala" : "x86_64-nirmala");
+        exit(0);
+    }
+    if (strcmp(a, "--version") == 0 || strcmp(a, "-dumpversion") == 0) {
+        puts("4.2.1");
+        exit(0);
+    }
+    if (strcmp(a, "-print-file-name=libc.a") == 0) {
+        puts("/usr/lib/libc.a");
+        exit(0);
+    }
+    return 0;
 }
+#endif
 
 static void parse_args(int argc, char **argv, struct opts *o)
 {
     int i;
-    const char *a;
 
     o->bits = (int)sizeof(void *) * 8;
     for (i = 1; i < argc; i++) {
-        a = argv[i];
-        if (strcmp(a, "-o") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
             o->out = argv[++i];
-        else if (strcmp(a, "-S") == 0)
+        else if (strcmp(argv[i], "-S") == 0)
             o->stop_s = 1;
-        else if (strcmp(a, "-c") == 0)
+        else if (strcmp(argv[i], "-c") == 0)
             o->stop_c = 1;
-        else if (strcmp(a, "-E") == 0)
+        else if (strcmp(argv[i], "-E") == 0)
             o->only_pp = 1;
-        else if (strcmp(a, "-save-temps") == 0)
+        else if (strcmp(argv[i], "-save-temps") == 0)
             o->save_temps = 1;
-        else if (strcmp(a, "-system-headers") == 0)
-            o->sysinc = 1;
-        else if (strcmp(a, "-m32") == 0)
+        else if (strcmp(argv[i], "-m32") == 0)
             o->bits = 32;
-        else if (strcmp(a, "-m64") == 0)
+        else if (strcmp(argv[i], "-m64") == 0)
             o->bits = 64;
-        else if (ignored_with_arg(a)) {
-            i++;
-        } else if (starts(a, "-std=") || (starts(a, "-W")
-                   && !starts(a, "-Wl,"))
-                || starts(a, "-f") || starts(a, "-M")
-                || starts(a, "-g") || strcmp(a, "-pipe") == 0
-                || strcmp(a, "-pedantic") == 0 || starts(a, "-march=")
-                || starts(a, "-mtune=") || starts(a, "-m")
-                || strcmp(a, "-ansi") == 0 || strcmp(a, "-w") == 0) {
+        else if (strcmp(argv[i], "-include") == 0 && i + 1 < argc) {
+            o->cc1_flags[o->ncc1++] = argv[i];
+            o->cc1_flags[o->ncc1++] = argv[++i];
+        }
+        else if (strncmp(argv[i], "-D", 2) == 0
+             || strncmp(argv[i], "-I", 2) == 0
+             || strncmp(argv[i], "-U", 2) == 0
+             || strncmp(argv[i], "-O", 2) == 0)
+            o->cc1_flags[o->ncc1++] = argv[i];
+#ifdef NIRCC_GCC_COMPAT
+        else if (argv[i][0] == '-' && argv[i][1] && gcc_flag(argc, argv, &i, o))
             continue;
-        } else if (starts(a, "-D") || starts(a, "-U")
-                   || starts(a, "-I") || starts(a, "-O")) {
-            if (a[2] == '\0' && i + 1 < argc && a[1] != 'O') {
-                char *m = malloc(strlen(argv[i + 1]) + 3);
-                sprintf(m, "%s%s", a, argv[i + 1]);
-                o->cc1_flags[o->ncc1++] = m;
-                i++;
-            } else {
-                o->cc1_flags[o->ncc1++] = argv[i];
-            }
-        } else if (strcmp(a, "-isystem") == 0 && i + 1 < argc) {
-            char *flag = malloc(strlen(argv[i + 1]) + 3);
-            sprintf(flag, "-I%s", argv[++i]);
-            o->cc1_flags[o->ncc1++] = flag;
-        } else if (a[0] == '-' && a[1] != '\0') {
+#endif
+        else if (argv[i][0] == '-' && argv[i][1])
             o->ld_flags[o->nld++] = argv[i];
-        } else if (o->ninputs < MAX_FILES)
+        else if (o->ninputs < MAX_FILES) {
+            o->langs[o->ninputs] = o->lang;
             o->inputs[o->ninputs++] = argv[i];
+        }
     }
     if (!o->ninputs)
         fail("no input files", "");
+}
+
+static int native_ld(void)
+{
+    return access("/usr/lib/crt0.o", R_OK) == 0;
+}
+
+static char *nircc_path(void)
+{
+    const char *path;
+    const char *p;
+    const char *colon;
+    char *dir;
+    char *cand;
+    size_t len;
+
+    if (native_ld())
+        return "/bin/nircc";
+
+    path = getenv("PATH");
+    if (path) {
+        p = path;
+        while (*p) {
+            colon = strchr(p, ':');
+            len = colon ? (size_t)(colon - p) : strlen(p);
+            dir = malloc(len + 1);
+            if (len > 0)
+                memcpy(dir, p, len);
+            else
+                strcpy(dir, ".");
+            dir[len] = '\0';
+            cand = join(dir, "nircc");
+            free(dir);
+            if (access(cand, X_OK) == 0)
+                return cand;
+            free(cand);
+            if (!colon)
+                break;
+            p = colon + 1;
+        }
+    }
+
+    if (access("./nircc", X_OK) == 0)
+        return "./nircc";
+
+    return join(self_dir, "nircc");
+}
+
+
+static int add_incs(char **argv, int n)
+{
+    char *p;
+
+    if (native_ld()) {
+        argv[n++] = "-I/usr/lib/nircc/include";
+        argv[n++] = "-I/usr/include";
+        return n;
+    }
+    p = malloc(strlen(self_dir) + 16);
+    sprintf(p, "-I%s/include", self_dir);
+    argv[n++] = p;
+    return n;
 }
 
 static char *compile_c(struct opts *o, const char *in, const char *asm_out)
@@ -201,18 +356,11 @@ static char *compile_c(struct opts *o, const char *in, const char *asm_out)
 
     sprintf(bits, "-m%d", o->bits);
     n = 0;
-    argv[n++] = join(self_dir, "nircc");
+    argv[n++] = nircc_path();
     argv[n++] = bits;
+    n = add_incs(argv, n);
     for (i = 0; i < o->ncc1; i++)
         argv[n++] = o->cc1_flags[i];
-    if (o->sysinc) {
-        argv[n++] = "-I/usr/local/include";
-        argv[n++] = o->bits == 32 ? "-I/usr/include/i386-linux-gnu"
-                                  : "-I/usr/include/x86_64-linux-gnu";
-        argv[n++] = "-I/usr/include";
-    }
-    argv[n] = malloc(strlen(self_dir) + 16);
-    sprintf(argv[n++], "-I%s/include", self_dir);
     if (o->only_pp)
         argv[n++] = "-E";
     argv[n++] = "-o";
@@ -228,7 +376,7 @@ static void assemble(struct opts *o, const char *in, const char *obj)
 {
     char *argv[8];
 
-    argv[0] = "as";
+    argv[0] = native_ld() ? "niras" : "as";
     argv[1] = o->bits == 32 ? "--32" : "--64";
     argv[2] = (char *)in;
     argv[3] = "-o";
@@ -238,12 +386,58 @@ static void assemble(struct opts *o, const char *in, const char *obj)
         fail("assembler failed for", in);
 }
 
+static void compile_obj(struct opts *o, const char *in, const char *obj)
+{
+    char *argv[MAX_ARGS + 16];
+    int n;
+    int i;
+
+    n = 0;
+    argv[n++] = nircc_path();
+    argv[n++] = "-c";
+    n = add_incs(argv, n);
+    for (i = 0; i < o->ncc1; i++)
+        argv[n++] = o->cc1_flags[i];
+    argv[n++] = "-o";
+    argv[n++] = (char *)obj;
+    argv[n++] = (char *)in;
+    argv[n] = NULL;
+    if (run(argv) != 0)
+        fail("compilation failed for", in);
+}
+
+static void link_nirld(struct opts *o, char **objs, int nobj)
+{
+    char *argv[MAX_FILES + MAX_ARGS + 12];
+    int n;
+    int i;
+
+    n = 0;
+    argv[n++] = "nirld";
+    argv[n++] = "-o";
+    argv[n++] = (char *)(o->out ? o->out : "a.out");
+    argv[n++] = "/usr/lib/crt0.o";
+    for (i = 0; i < nobj; i++)
+        argv[n++] = objs[i];
+    for (i = 0; i < o->nld; i++)
+        argv[n++] = o->ld_flags[i];
+    argv[n++] = "-L/usr/lib";
+    argv[n++] = "-lc";
+    argv[n] = NULL;
+    if (run(argv) != 0)
+        fail("link failed", argv[2]);
+}
+
 static void link_all(struct opts *o, char **objs, int nobj)
 {
     char *argv[MAX_FILES + MAX_ARGS + 8];
     int n;
     int i;
 
+    if (native_ld()) {
+        link_nirld(o, objs, nobj);
+        return;
+    }
     n = 0;
     argv[n++] = "cc";
     argv[n++] = o->bits == 32 ? "-m32" : "-m64";
@@ -275,16 +469,31 @@ int main(int argc, char **argv)
     nobj = 0;
     for (i = 0; i < o.ninputs; i++) {
         ext = ext_of(o.inputs[i]);
-        if (strcmp(ext, ".h") == 0) {
-            if (o.stop_c && o.out) {
-                FILE *f = fopen(o.out, "w");
-                if (f)
-                    fclose(f);
-            }
+#ifdef NIRCC_GCC_COMPAT
+        if (o.langs[i]) {
+            if (strcmp(o.langs[i], "c") == 0 || strcmp(o.langs[i], "c-header") == 0)
+                ext = ".c";
+            else if (strcmp(o.langs[i], "assembler") == 0)
+                ext = ".s";
+        }
+#endif
+        if (strcmp(ext, ".o") == 0
+#ifdef NIRCC_GCC_COMPAT
+            || strcmp(ext, ".a") == 0 || strcmp(ext, ".so") == 0
+#endif
+            ) {
+            objs[nobj++] = o.inputs[i];
             continue;
         }
-        if (strcmp(ext, ".o") == 0 || strcmp(ext, ".a") == 0) {
-            objs[nobj++] = o.inputs[i];
+        if (0 && strcmp(ext, ".c") == 0 && !o.only_pp && !o.stop_s && o.bits == 64) {
+            if (o.stop_c && o.out && o.ninputs == 1)
+                obj_path = (char *)o.out;
+            else if (o.stop_c)
+                obj_path = swap_ext(o.inputs[i], ".o");
+            else
+                obj_path = make_temp(".o", 0);
+            compile_obj(&o, o.inputs[i], obj_path);
+            objs[nobj++] = obj_path;
             continue;
         }
         if (strcmp(ext, ".c") == 0) {

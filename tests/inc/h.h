@@ -3,4 +3,4 @@
 
 #define LIMIT 4
 
-#endif /* INC_H_H */
+#endif

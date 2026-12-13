@@ -1,4 +1,3 @@
-/* expect: 7 */
 #include <stdio.h>
 
 struct point {

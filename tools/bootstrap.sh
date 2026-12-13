@@ -1,26 +1,25 @@
 #!/bin/sh
-# Self-hosting check: nircc compiles itself, the result is tested, then
-# compiles itself again, and both generations must be identical.
-# Usage: sh tools/bootstrap.sh      (or: make bootstrap)
-# Env:   BITS=64|32  OPT=-O0|-O1  DIR=/tmp/nircc-boot
 
 cd "$(dirname "$0")/.." || exit 1
 BITS=${BITS:-64}
 OPT=${OPT:-}
 DIR=${DIR:-/tmp/nircc-boot}
-FILES="util target type lex pp peep parse gen main"
+FILES="util target type lex pp peep parse gen main enc"
 rm -rf "$DIR"
 mkdir -p "$DIR" || exit 1
 [ -x ./nircc ] || make -s nircc || exit 1
 
-# build STAGE COMPILER: compile every source with COMPILER, link DIR/stageN/nircc
 build() {
 	d=$DIR/stage$1
 	mkdir -p "$d"
 	objs=
 	for f in $FILES; do
-		$2 $OPT -m$BITS -Iinclude "src/$f.c" -o "$d/$f.s" || return 1
-		as --$BITS "$d/$f.s" -o "$d/$f.o" || return 1
+		if [ "$BITS" = 64 ]; then
+			$2 $OPT -m64 -Iinclude -c "src/$f.c" -o "$d/$f.o" || return 1
+		else
+			$2 $OPT -m$BITS -Iinclude "src/$f.c" -o "$d/$f.s" || return 1
+			as --$BITS "$d/$f.s" -o "$d/$f.o" || return 1
+		fi
 		objs="$objs $d/$f.o"
 	done
 	cc -m$BITS -no-pie $objs -o "$d/nircc"
@@ -58,9 +57,11 @@ done_ok
 
 step "[4/4] stage 2 and stage 3 are identical"
 : >"$DIR/diff.log"
+X=s
+[ "$BITS" = 64 ] && X=o
 for f in $FILES; do
-	cmp -s "$DIR/stage2/$f.s" "$DIR/stage3/$f.s" ||
-		echo "differs: $f.s" >>"$DIR/diff.log"
+	cmp -s "$DIR/stage2/$f.$X" "$DIR/stage3/$f.$X" ||
+		echo "differs: $f.$X" >>"$DIR/diff.log"
 done
 cmp -s "$DIR/stage2/nircc" "$DIR/stage3/nircc" ||
 	echo "differs: nircc binary" >>"$DIR/diff.log"

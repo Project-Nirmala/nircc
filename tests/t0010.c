@@ -1,4 +1,3 @@
-/* expect: 42 */
 #include <stdio.h>
 
 static int counter(void) {

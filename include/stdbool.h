@@ -1,5 +1,5 @@
-#ifndef NIRCC_STDBOOL_H
-#define NIRCC_STDBOOL_H
+#ifndef STDBOOL_H
+#define STDBOOL_H
 #define bool _Bool
 #define true 1
 #define false 0

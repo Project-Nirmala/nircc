@@ -1,10 +1,4 @@
 #!/bin/sh
-# Usage: sh tests/run.sh              menu (asks which test to run)
-#        sh tests/run.sh all          every test
-#        sh tests/run.sh t0004 t0008  chosen tests
-# Env:   BITS=64|32  NIRCC=./nircc  OPT=-O0|-O1|-O2
-# A test is tests/NAME.c. Line 1 may hold "expect: N" (exit code, default 0).
-# If tests/NAME.out exists, the program's stdout must match it exactly.
 
 cd "$(dirname "$0")/.." || exit 1
 BITS=${BITS:-64}
@@ -21,7 +15,7 @@ for f in tests/*.c; do
 done
 
 want_exit() {
-	w=$(sed -n '1s/.*expect: *\([0-9][0-9]*\).*/\1/p' "tests/$1.c")
+	w=$(cat "tests/$1.exit" 2>/dev/null)
 	echo "${w:-0}"
 }
 
