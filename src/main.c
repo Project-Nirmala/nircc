@@ -4,6 +4,43 @@
 static char *force_inc[16];
 static int nforce_inc;
 
+#ifdef NIRCC_GCC_COMPAT
+static const char builtins[] =
+	"static unsigned short __builtin_bswap16(unsigned short x)"
+	"{ return (unsigned short)((x >> 8) | (x << 8)); }"
+	"static unsigned int __builtin_bswap32(unsigned int x)"
+	"{ return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24); }"
+	"static unsigned long long __builtin_bswap64(unsigned long long x)"
+	"{ return ((unsigned long long)__builtin_bswap32((unsigned int)x) << 32)"
+	" | __builtin_bswap32((unsigned int)(x >> 32)); }"
+	"static int __builtin_popcountll(unsigned long long x)"
+	"{ int n = 0; while (x) { x &= x - 1; n++; } return n; }"
+	"static int __builtin_popcountl(unsigned long x) { return __builtin_popcountll(x); }"
+	"static int __builtin_popcount(unsigned int x) { return __builtin_popcountll(x); }"
+	"static int __builtin_ctzll(unsigned long long x)"
+	"{ int n = 0; while (n < 63 && !(x & 1)) { x >>= 1; n++; } return n; }"
+	"static int __builtin_ctzl(unsigned long x) { return __builtin_ctzll(x); }"
+	"static int __builtin_ctz(unsigned int x) { return __builtin_ctzll(x); }"
+	"static int __builtin_clzll(unsigned long long x)"
+	"{ int n = 0; while (n < 63 && !(x >> 63)) { x <<= 1; n++; } return n; }"
+	"static int __builtin_clzl(unsigned long x)"
+	"{ return __builtin_clzll(x) - (64 - (int)sizeof(long) * 8); }"
+	"static int __builtin_clz(unsigned int x) { return __builtin_clzll(x) - 32; }\n";
+
+static char *add_builtins(char *src)
+{
+	char *r;
+
+	if (!strstr(src, "__builtin_bswap") && !strstr(src, "__builtin_popcount")
+		&& !strstr(src, "__builtin_ctz") && !strstr(src, "__builtin_clz"))
+		return src;
+	r = xalloc(strlen(builtins) + strlen(src) + 1);
+	strcpy(r, builtins);
+	strcat(r, src);
+	return r;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	const char *in;
@@ -25,17 +62,17 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
 			outpath = argv[++i];
-        else if (strcmp(argv[i], "-E") == 0)
-            only_pp = 1;
-        else if (strncmp(argv[i], "-D", 2) == 0) {
-            eq = strchr(argv[i] + 2, '=');
-            if (eq) {
-                *eq = '\0';
-                pp_define(argv[i] + 2, eq + 1);
-            } else {
-                pp_define(argv[i] + 2, "1");
-            }
-        }
+		else if (strcmp(argv[i], "-E") == 0)
+			only_pp = 1;
+		else if (strncmp(argv[i], "-D", 2) == 0) {
+			eq = strchr(argv[i] + 2, '=');
+			if (eq) {
+				*eq = '\0';
+				pp_define(argv[i] + 2, eq + 1);
+			} else {
+				pp_define(argv[i] + 2, "1");
+			}
+		}
 		else if (strncmp(argv[i], "-U", 2) == 0)
 			pp_undef_name(argv[i] + 2);
 		else if (strcmp(argv[i], "-O0") == 0)
@@ -59,6 +96,9 @@ int main(int argc, char **argv)
 			bits = 32;
 		else if (strcmp(argv[i], "-m64") == 0)
 			bits = 64;
+		else if (strcmp(argv[i], "-mno-sse") == 0
+			 || strcmp(argv[i], "-mgeneral-regs-only") == 0)
+			gen_set_nosse(1);
 		else if (strcmp(argv[i], "-fPIC") == 0 || strcmp(argv[i], "-fpic") == 0
 			 || strcmp(argv[i], "-fPIE") == 0 || strcmp(argv[i], "-fpie") == 0)
 			gen_set_pic(1);
@@ -122,16 +162,19 @@ int main(int argc, char **argv)
 		src = joined;
 	}
 	pre = preprocess(src, in);
-    if (only_pp) {
-        out = outpath ? fopen(outpath, "w") : stdout;
-        if (!out)
-            die("cannot write '%s'", outpath);
-        fputs(pre, out);
-        if (out != stdout)
-            fclose(out);
-        return 0;
-    }
-    toks = lex_all(pre);
+	if (only_pp) {
+		out = outpath ? fopen(outpath, "w") : stdout;
+		if (!out)
+			die("cannot write '%s'", outpath);
+		fputs(pre, out);
+		if (out != stdout)
+			fclose(out);
+		return 0;
+	}
+	#ifdef NIRCC_GCC_COMPAT
+	pre = add_builtins(pre);
+#endif
+	toks = lex_all(pre);
 	unit = parse_unit(toks);
 	out = stdout;
 	if (outpath) {

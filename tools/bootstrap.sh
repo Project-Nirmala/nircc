@@ -3,8 +3,10 @@
 cd "$(dirname "$0")/.." || exit 1
 BITS=${BITS:-64}
 OPT=${OPT:-}
+DEFS=
+[ "${GCC_COMPAT:-0}" = 1 ] && DEFS=-DNIRCC_GCC_COMPAT
 DIR=${DIR:-/tmp/nircc-boot}
-FILES="util target type lex pp peep parse gen main enc"
+FILES="util target type lex pp peep parse gen main"
 rm -rf "$DIR"
 mkdir -p "$DIR" || exit 1
 [ -x ./nircc ] || make -s nircc || exit 1
@@ -14,12 +16,8 @@ build() {
 	mkdir -p "$d"
 	objs=
 	for f in $FILES; do
-		if [ "$BITS" = 64 ]; then
-			$2 $OPT -m64 -Iinclude -c "src/$f.c" -o "$d/$f.o" || return 1
-		else
-			$2 $OPT -m$BITS -Iinclude "src/$f.c" -o "$d/$f.s" || return 1
-			as --$BITS "$d/$f.s" -o "$d/$f.o" || return 1
-		fi
+		$2 $OPT $DEFS -m$BITS -Iinclude "src/$f.c" -o "$d/$f.s" || return 1
+		as --$BITS "$d/$f.s" -o "$d/$f.o" || return 1
 		objs="$objs $d/$f.o"
 	done
 	cc -m$BITS -no-pie $objs -o "$d/nircc"
@@ -57,8 +55,7 @@ done_ok
 
 step "[4/4] stage 2 and stage 3 are identical"
 : >"$DIR/diff.log"
-X=s
-[ "$BITS" = 64 ] && X=o
+X=o
 for f in $FILES; do
 	cmp -s "$DIR/stage2/$f.$X" "$DIR/stage3/$f.$X" ||
 		echo "differs: $f.$X" >>"$DIR/diff.log"

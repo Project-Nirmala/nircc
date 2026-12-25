@@ -64,8 +64,15 @@ static const struct kw kws[] = {
 	{ "__attribute", T_KW_ATTRIBUTE },
 	{ "__attribute__", T_KW_ATTRIBUTE },
 	{ "__extension__", T_KW_EXTENSION },
+	{ "asm", T_KW_ASM },
 	{ "__asm", T_KW_ASM },
 	{ "__asm__", T_KW_ASM },
+	{ "__typeof", T_KW_TYPEOF },
+	{ "__typeof__", T_KW_TYPEOF },
+#ifdef NIRCC_GCC_COMPAT
+	{ "typeof", T_KW_TYPEOF },
+	{ "asm", T_KW_ASM },
+#endif
 	{ NULL, T_EOF }
 };
 
@@ -499,6 +506,8 @@ static void lex_quoted(const char **pp, int line, int enc, struct token *t)
 	t->ival = enc == ENC_WCHAR ? (long)(int)(unsigned int)cv : (long)cv;
 }
 
+static int pack_now;
+
 struct token *lex_all(const char *src)
 {
 	struct token *toks;
@@ -528,6 +537,12 @@ struct token *lex_all(const char *src)
 				bol = 1;
 			}
 			p++;
+		}
+		if (bol && strncmp(p, "#nircc_pack ", 12) == 0) {
+			pack_now = atoi(p + 12);
+			while (*p && *p != '\n')
+				p++;
+			continue;
 		}
 		if (bol && *p == '#') {
 			p = line_marker(p, &line);
@@ -614,6 +629,8 @@ struct token *lex_all(const char *src)
 			for (i = 0; kws[i].name; i++)
 				if (strcmp(kws[i].name, toks[n].text) == 0)
 					toks[n].kind = kws[i].kind;
+			if (toks[n].kind == T_KW_STRUCT || toks[n].kind == T_KW_UNION)
+				toks[n].ival = pack_now;
 			if (toks[n].kind == T_KW_CONST && strstr(toks[n].text, "volatile"))
 				toks[n].ival = 1;
 			n++;
@@ -627,6 +644,6 @@ struct token *lex_all(const char *src)
 		if (!ops[i].text)
 			die_at(line, "unexpected character '%c'", *p);
 		toks[n++].kind = ops[i].kind;
-		p += len;
+		p += strlen(ops[i].text);
 	}
 }

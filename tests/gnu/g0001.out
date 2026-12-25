@@ -1,0 +1,15 @@
+hello
+add 12
+rw 15
+mem 4
+imm 115
+named 19
+byte b
+quad 2199023255552
+word 15
+match 12
+cpuid 1
+loop 0
+ptr 42 43
+call 42 16
+1

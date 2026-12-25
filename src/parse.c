@@ -17,6 +17,7 @@ struct sym {
 	int has_init;
 	int is_tls;
 	int is_vla;
+	char *regname;
 	struct node *gnode;
 	struct type *fty;
 };
@@ -60,6 +61,15 @@ struct fref {
 	struct fref *next;
 };
 
+struct attrs {
+	int weak;
+	int flags;
+	int align;
+	int packed;
+	char *section;
+};
+
+static struct attrs at;
 static struct fref *frefs;
 static int refs_resolved;
 static struct type *ty_valist;
@@ -239,6 +249,7 @@ static int alloc_local(struct type *ty)
 static int g_alignas;
 static int g_decl_align;
 static int g_decl_tls;
+static char *g_decl_section;
 
 static struct type *type_name(void);
 static struct node *decay(struct node *n);
@@ -263,6 +274,7 @@ static struct param *parse_params(int *nparams, int *variadic);
 static struct type *decl_suffix(struct type *base);
 static int has_vla(struct type *t);
 static void skip_attrs(void);
+static char *last_asm;
 static struct node *elem_lvalue(struct node *arr, long i, int line);
 static void declare_func(char *name, struct type *ft, int line, int is_static);
 static struct node *var_node(struct sym *s, int line);
@@ -729,6 +741,7 @@ static int token_is_type(struct token *t)
 	case T_KW_BOOL:
 	case T_KW_ATTRIBUTE:
 	case T_KW_EXTENSION:
+	case T_KW_TYPEOF:
 	case T_KW_ALIGNAS:
 	case T_KW_ATOMIC:
 	case T_KW_THREAD_LOCAL:
@@ -785,11 +798,14 @@ static void place_bits(struct type *t, struct type *mt, long width, int named,
 }
 
 static int place_member(struct type *t, struct type *mt, int al,
-			long *bitpos)
+			long *bitpos, int packed)
 {
 	int off;
 	int a;
 
+	if (packed)
+		a = al ? al : 1;
+	else
 	a = mt->align > al ? mt->align : al;
 	if (t->is_union) {
 		if (mt->size > t->size)
@@ -805,8 +821,27 @@ static int place_member(struct type *t, struct type *mt, int al,
 	return off;
 }
 
+static void unpack(struct type *t)
+{
+	struct member *m;
+	int off;
+
+	off = 0;
+	t->size = 0;
+	t->align = 1;
+	for (m = t->members; m; m = m->next) {
+		if (m->bit_width)
+			die_at(cur->line, "packed bit-fields are not supported");
+		m->offset = t->is_union ? 0 : off;
+		off = m->offset + m->ty->size;
+		if (off > t->size)
+			t->size = off;
+	}
+}
+
 static struct type *struct_spec(void)
 {
+	int pragma_pack;
 	struct type *t;
 	struct tag *tg_;
 	struct member *m;
@@ -820,14 +855,25 @@ static struct type *struct_spec(void)
 	int line;
 	long bitpos;
 	long width;
-	int byteoff;
-	int shift;
+	int byteoff = 0;
+	int shift = 0;
 	int memal;
+	int mal;
+	int pk;
+	int mpk;
+	int sal;
+	struct attrs outer;
+	struct attrs mat;
 
 	line = cur->line;
 	is_union = cur->kind == T_KW_UNION;
+	pragma_pack = (int)cur->ival;
 	advance();
+	outer = at;
+	memset(&at, 0, sizeof at);
 	skip_attrs();
+	pk = at.packed;
+	sal = at.align;
 	name = NULL;
 	if (cur->kind == T_IDENT) {
 		name = cur->text;
@@ -848,6 +894,7 @@ static struct type *struct_spec(void)
 		if (!name)
 			die_at(cur->line, "expected struct body");
 		last_spec_anon = 0;
+		at = outer;
 		return t;
 	}
 	if (t->members || t->size)
@@ -864,11 +911,13 @@ static struct type *struct_spec(void)
 			continue;
 		}
 		last_spec_anon = 0;
+		memset(&at, 0, sizeof at);
 		base = specifiers(NULL);
 		if (!base)
 			die_at(cur->line, "expected member type");
 		anon = last_spec_anon;
 		memal = g_alignas;
+		mat = at;
 		if (cur->kind == T_SEMI && !anon) {
 			advance();
 			continue;
@@ -877,8 +926,18 @@ static struct type *struct_spec(void)
 			width = -1;
 			mname = NULL;
 			mt = base;
+			at = mat;
 			if (cur->kind != T_COLON && cur->kind != T_SEMI)
 				mt = declarator(base, &mname);
+			mal = at.align > memal ? at.align : memal;
+			mpk = pk || at.packed;
+			if (pragma_pack && (cur->kind != T_COLON)) {
+				if (mal < mt->align && !mpk)
+					mal = mt->align;
+				if (mal > pragma_pack)
+					mal = pragma_pack;
+				mpk = 1;
+			}
 			if (accept(T_COLON)) {
 				width = const_eval(cond());
 				if (!is_integer(mt) || width < 0
@@ -886,6 +945,8 @@ static struct type *struct_spec(void)
 					die_at(cur->line, "bad bit-field");
 			}
 			if (width >= 0) {
+				if (mpk)
+					die_at(cur->line, "packed bit-fields are not supported");
 				place_bits(t, mt, width, mname != NULL,
 					   &bitpos, &byteoff, &shift);
 				if (!mname || width == 0) {
@@ -911,7 +972,7 @@ static struct type *struct_spec(void)
 				m->bit_width = (int)width;
 				m->bit_shift = shift;
 			} else {
-				m->offset = place_member(t, mt, memal, &bitpos);
+				m->offset = place_member(t, mt, mal, &bitpos, mpk);
 			}
 			if (tail)
 				tail->next = m;
@@ -925,7 +986,14 @@ static struct type *struct_spec(void)
 	}
 	advance();
 	skip_attrs();
+	if (at.packed && !pk)
+		unpack(t);
+	if (at.align > sal)
+		sal = at.align;
+	if (sal > t->align)
+		t->align = sal;
 	t->size = align_to(t->size, t->align);
+	at = outer;
 	last_spec_anon = name == NULL;
 	return t;
 }
@@ -965,59 +1033,148 @@ static struct type *enum_spec(void)
 static struct type *finish_type(struct type *t, int uns, int sh, int lng,
 				int dbl, int sg)
 {
-    if (dbl) {
-        if (t != ty_double || uns || sh || lng > 1 || sg)
-            die_at(cur->line, "invalid type specifier combination");
-        return lng ? ty_ldouble : ty_double;
-    }
-    if (lng >= 3)
-        die_at(cur->line, "too many 'long' specifiers");
-    if (lng >= 2 && tg->bits == 32)
-        die_at(cur->line, "'long long' is not supported with -m32");
-    if (!t && (uns || sh))
-        t = ty_int;
-    if (!t)
-        return NULL;
-    if (sh && t->kind == TY_INT)
-        return uns ? ty_ushort : ty_short;
-    if (t->kind == TY_CHAR && !t->is_bool && sg && !uns)
-        return ty_schar;
-    if (t->kind == TY_LONG && lng >= 2)
-        return uns ? ty_ullong : ty_llong;
-    if (!uns)
-        return t;
-    if (t->kind == TY_CHAR)
-        return ty_uchar;
-    if (t->kind == TY_INT)
-        return ty_uint;
-    if (t->kind == TY_LONG)
-        return ty_ulong;
-    die_at(cur->line, "invalid use of unsigned");
-    return t;
+	if (dbl) {
+		if (t != ty_double || uns || sh || lng > 1 || sg)
+			die_at(cur->line, "invalid type specifier combination");
+		return lng ? ty_ldouble : ty_double;
+	}
+	if (lng >= 3)
+		die_at(cur->line, "too many 'long' specifiers");
+	if (lng >= 2 && tg->bits == 32)
+		die_at(cur->line, "'long long' is not supported with -m32");
+	if (!t && (uns || sh))
+		t = ty_int;
+	if (!t)
+		return NULL;
+	if (sh && t->kind == TY_INT)
+		return uns ? ty_ushort : ty_short;
+	if (t->kind == TY_CHAR && !t->is_bool && sg && !uns)
+		return ty_schar;
+	if (t->kind == TY_LONG && lng >= 2)
+		return uns ? ty_ullong : ty_llong;
+	if (!uns)
+		return t;
+	if (t->kind == TY_CHAR)
+		return ty_uchar;
+	if (t->kind == TY_INT)
+		return ty_uint;
+	if (t->kind == TY_LONG)
+		return ty_ulong;
+	die_at(cur->line, "invalid use of unsigned");
+	return t;
+}
+
+static char *attr_name(struct token *t)
+{
+	size_t n;
+
+	if (!t->text)
+		return NULL;
+	n = strlen(t->text);
+	if (n > 4 && strncmp(t->text, "__", 2) == 0
+	    && strcmp(t->text + n - 2, "__") == 0)
+		return xstrndup(t->text + 2, n - 4);
+	return t->text;
+}
+
+static void skip_parens(void)
+{
+	int depth;
+
+	if (cur->kind != T_LPAREN)
+		return;
+	depth = 0;
+	do {
+		if (cur->kind == T_LPAREN)
+			depth++;
+		else if (cur->kind == T_RPAREN)
+			depth--;
+		else if (cur->kind == T_EOF)
+			die_at(cur->line, "unterminated attribute");
+		advance();
+	} while (depth > 0);
+}
+
+#ifdef NIRCC_GCC_COMPAT
+static void attr_gnu(const char *name)
+{
+	long v;
+
+	if (strcmp(name, "packed") == 0) {
+		at.packed = 1;
+	} else if (strcmp(name, "aligned") == 0) {
+		v = 16;
+		if (accept(T_LPAREN)) {
+			v = const_eval(cond());
+			expect(T_RPAREN, "')'");
+		}
+		if (v <= 0 || (v & (v - 1)) != 0)
+			die_at(cur->line, "invalid alignment");
+		if (v > at.align)
+			at.align = (int)v;
+	} else if (strcmp(name, "section") == 0) {
+		expect(T_LPAREN, "'('");
+		if (cur->kind != T_STR)
+			die_at(cur->line, "section name must be a string");
+		at.section = xstrndup(cur->text, (size_t)cur->len);
+		advance();
+		expect(T_RPAREN, "')'");
+	} else if (strcmp(name, "naked") == 0) {
+		at.flags |= ATTR_NAKED;
+	} else if (strcmp(name, "used") == 0) {
+		at.flags |= ATTR_USED;
+	} else if (strcmp(name, "constructor") == 0) {
+		at.flags |= ATTR_CTOR;
+		skip_parens();
+	} else if (strcmp(name, "destructor") == 0) {
+		at.flags |= ATTR_DTOR;
+		skip_parens();
+	} else {
+		skip_parens();
+	}
+}
+#endif
+
+static void attribute(void)
+{
+	char *name;
+
+	advance();
+	expect(T_LPAREN, "'('");
+	expect(T_LPAREN, "'('");
+	while (cur->kind != T_RPAREN) {
+		if (accept(T_COMMA))
+			continue;
+		name = attr_name(cur);
+		if (!name)
+			die_at(cur->line, "bad attribute");
+		advance();
+		if (strcmp(name, "weak") == 0) {
+			at.weak = 1;
+			continue;
+		}
+#ifdef NIRCC_GCC_COMPAT
+		attr_gnu(name);
+#else
+		skip_parens();
+#endif
+	}
+	expect(T_RPAREN, "')'");
+	expect(T_RPAREN, "')'");
 }
 
 static void skip_attrs(void)
 {
-	int depth;
-
 	for (;;) {
 		if (cur->kind == T_KW_EXTENSION || cur->kind == T_KW_RESTRICT) {
 			advance();
-		} else if (cur->kind == T_KW_ATTRIBUTE
-			   || cur->kind == T_KW_ASM) {
+		} else if (cur->kind == T_KW_ATTRIBUTE) {
+			attribute();
+		} else if (cur->kind == T_KW_ASM) {
 			advance();
-			if (cur->kind != T_LPAREN)
-				continue;
-			depth = 0;
-			do {
-				if (cur->kind == T_LPAREN)
-					depth++;
-				else if (cur->kind == T_RPAREN)
-					depth--;
-				else if (cur->kind == T_EOF)
-					die_at(cur->line, "unterminated attribute");
-				advance();
-			} while (depth > 0);
+			if (cur->kind == T_LPAREN && cur[1].kind == T_STR)
+				last_asm = cur[1].text;
+			skip_parens();
 		} else {
 			return;
 		}
@@ -1026,143 +1183,152 @@ static void skip_attrs(void)
 
 static struct type *atomic_of(struct type *t)
 {
-    struct type *a;
+	struct type *a;
 
-    if (t->is_atomic || t->kind == TY_STRUCT || t->kind == TY_ARRAY
-        || t->kind == TY_FUNC || t->kind == TY_VOID)
-        return t;
-    a = xalloc(sizeof *a);
-    *a = *t;
-    a->is_atomic = 1;
-    return a;
+	if (t->is_atomic || t->kind == TY_STRUCT || t->kind == TY_ARRAY
+		|| t->kind == TY_FUNC || t->kind == TY_VOID)
+		return t;
+	a = xalloc(sizeof *a);
+	*a = *t;
+	a->is_atomic = 1;
+	return a;
 }
 
 static struct type *specifiers(int *storage)
 {
-    struct type *t;
-    struct sym *s;
-    int dummy;
-    int uns;
-    int sh;
-    int lng;
-    int dbl;
-    int sg;
-    int atomic;
-    int cq;
-    int al;
-    long av;
+	struct type *t;
+	struct sym *s;
+	int dummy;
+	int uns;
+	int sh;
+	int lng;
+	int dbl;
+	int sg;
+	int atomic;
+	int cq;
+	int al;
+	long av;
 
-    if (!storage) {
-        dummy = 0;
-        storage = &dummy;
-    }
-    t = NULL;
-    uns = 0;
-    sh = 0;
-    lng = 0;
-    dbl = 0;
-    sg = 0;
-    atomic = 0;
-    cq = 0;
-    al = 0;
-    for (;;) {
-        switch (cur->kind) {
-        case T_KW_TYPEDEF: *storage |= 1; advance(); continue;
-        case T_KW_STATIC: *storage |= 2; advance(); continue;
-        case T_KW_EXTERN: *storage |= 4; advance(); continue;
-        case T_KW_INLINE: *storage |= 8; advance(); continue;
-        case T_KW_THREAD_LOCAL: *storage |= 16; advance(); continue;
-        case T_KW_NORETURN: *storage |= 32; advance(); continue;
-        case T_KW_REGISTER:
-        case T_KW_AUTO:
-        case T_KW_RESTRICT:
-        case T_KW_EXTENSION: advance(); continue;
-        case T_KW_CONST:
-            if (!cur->ival)
-                cq = 1;
-            advance();
-            continue;
-        case T_KW_ATTRIBUTE: skip_attrs(); continue;
-        case T_KW_ALIGNAS:
-            advance();
-            expect(T_LPAREN, "'('");
-            if (token_is_type(cur)) {
-                av = type_name()->align;
-            } else {
-                av = const_eval(cond());
-            }
-            expect(T_RPAREN, "')'");
-            if (av < 0 || (av & (av - 1)) != 0)
-                die_at(cur->line, "invalid alignment");
-            if (av > al)
-                al = (int)av;
-            continue;
-        case T_KW_ATOMIC:
-            advance();
-            if (cur->kind == T_LPAREN) {
-                advance();
-                t = type_name();
-                expect(T_RPAREN, "')'");
-            }
-            atomic = 1;
-            continue;
-        case T_KW_UNSIGNED: uns = 1; advance(); continue;
-        case T_KW_SIGNED:
-            sg = 1;
-            if (!t)
-                t = ty_int;
-            advance();
-            continue;
-        case T_KW_SHORT: sh = 1; advance(); continue;
-        case T_KW_INT:
-            if (!t)
-                t = ty_int;
-            advance();
-            continue;
-        case T_KW_CHAR: t = ty_char; advance(); continue;
-        case T_KW_BOOL: t = ty_bool; advance(); continue;
-        case T_KW_LONG:
-            lng++;
-            if (t != ty_double)
-                t = ty_long;
-            advance();
-            continue;
-        case T_KW_FLOAT: t = ty_float; advance(); continue;
-        case T_KW_DOUBLE: t = ty_double; dbl = 1; advance(); continue;
-        case T_KW_VOID: t = ty_void; advance(); continue;
-        case T_KW_STRUCT:
-        case T_KW_UNION:
-            t = struct_spec();
-            continue;
-        case T_KW_ENUM:
-            t = enum_spec();
-            continue;
-        case T_IDENT:
-            if (!t && !uns && !sh) {
-                s = lookup(cur->text);
-                if (s && s->kind == S_TYPEDEF) {
-                    t = s->ty;
-                    advance();
-                    continue;
-                }
-            }
-            t = finish_type(t, uns, sh, lng, dbl, sg);
-            if (t && atomic)
-                t = atomic_of(t);
-            if (t && cq)
-                t = type_const(t);
-            g_alignas = al;
-            return t;
-        default:
-            t = finish_type(t, uns, sh, lng, dbl, sg);
-            if (t && atomic)
-                t = atomic_of(t);
-            if (t && cq)
-                t = type_const(t);
-            g_alignas = al;
-            return t;
-        }
-    }
+	if (!storage) {
+		dummy = 0;
+		storage = &dummy;
+	}
+	t = NULL;
+	uns = 0;
+	sh = 0;
+	lng = 0;
+	dbl = 0;
+	sg = 0;
+	atomic = 0;
+	cq = 0;
+	al = 0;
+	for (;;) {
+		switch (cur->kind) {
+		case T_KW_TYPEDEF: *storage |= 1; advance(); continue;
+		case T_KW_STATIC: *storage |= 2; advance(); continue;
+		case T_KW_EXTERN: *storage |= 4; advance(); continue;
+		case T_KW_INLINE: *storage |= 8; advance(); continue;
+		case T_KW_THREAD_LOCAL: *storage |= 16; advance(); continue;
+		case T_KW_NORETURN: *storage |= 32; advance(); continue;
+		case T_KW_REGISTER:
+		case T_KW_AUTO:
+		case T_KW_RESTRICT:
+		case T_KW_EXTENSION: advance(); continue;
+		case T_KW_CONST:
+			if (!cur->ival)
+				cq = 1;
+			advance();
+			continue;
+		case T_KW_ATTRIBUTE: skip_attrs(); continue;
+		case T_KW_TYPEOF:
+			advance();
+			expect(T_LPAREN, "'('");
+			if (token_is_type(cur))
+				t = type_name();
+			else
+				t = expr()->ty;
+			expect(T_RPAREN, "')'");
+			continue;
+		case T_KW_ALIGNAS:
+			advance();
+			expect(T_LPAREN, "'('");
+			if (token_is_type(cur)) {
+				av = type_name()->align;
+			} else {
+				av = const_eval(cond());
+			}
+			expect(T_RPAREN, "')'");
+			if (av < 0 || (av & (av - 1)) != 0)
+				die_at(cur->line, "invalid alignment");
+			if (av > al)
+				al = (int)av;
+			continue;
+		case T_KW_ATOMIC:
+			advance();
+			if (cur->kind == T_LPAREN) {
+				advance();
+				t = type_name();
+				expect(T_RPAREN, "')'");
+			}
+			atomic = 1;
+			continue;
+		case T_KW_UNSIGNED: uns = 1; advance(); continue;
+		case T_KW_SIGNED:
+			sg = 1;
+			if (!t)
+				t = ty_int;
+			advance();
+			continue;
+		case T_KW_SHORT: sh = 1; advance(); continue;
+		case T_KW_INT:
+			if (!t)
+				t = ty_int;
+			advance();
+			continue;
+		case T_KW_CHAR: t = ty_char; advance(); continue;
+		case T_KW_BOOL: t = ty_bool; advance(); continue;
+		case T_KW_LONG:
+			lng++;
+			if (t != ty_double)
+				t = ty_long;
+			advance();
+			continue;
+		case T_KW_FLOAT: t = ty_float; advance(); continue;
+		case T_KW_DOUBLE: t = ty_double; dbl = 1; advance(); continue;
+		case T_KW_VOID: t = ty_void; advance(); continue;
+		case T_KW_STRUCT:
+		case T_KW_UNION:
+			t = struct_spec();
+			continue;
+		case T_KW_ENUM:
+			t = enum_spec();
+			continue;
+		case T_IDENT:
+			if (!t && !uns && !sh) {
+				s = lookup(cur->text);
+				if (s && s->kind == S_TYPEDEF) {
+					t = s->ty;
+					advance();
+					continue;
+				}
+			}
+			t = finish_type(t, uns, sh, lng, dbl, sg);
+			if (t && atomic)
+				t = atomic_of(t);
+			if (t && cq)
+				t = type_const(t);
+			g_alignas = al;
+			return t;
+		default:
+			t = finish_type(t, uns, sh, lng, dbl, sg);
+			if (t && atomic)
+				t = atomic_of(t);
+			if (t && cq)
+				t = type_const(t);
+			g_alignas = al;
+			return t;
+		}
+	}
 }
 
 static int is_grouping(struct token *t)
@@ -1421,88 +1587,88 @@ static struct node *scale(struct node *r, struct type *ptr)
 
 static struct node *mk_binop(int op, struct node *l, struct node *r, int line)
 {
-    struct node *n;
-    struct node *d;
-    struct node *t;
+	struct node *n;
+	struct node *d;
+	struct node *t;
 
-    l = decay(l);
-    r = decay(r);
-    n = new_node(N_BINOP, line);
-    n->op = op;
-    if (op == T_PLUS && is_integer(l->ty) && is_ptr(r->ty)) {
-        t = l;
-        l = r;
-        r = t;
-    }
-    if ((op == T_PLUS || op == T_MINUS) && is_ptr(l->ty)
-        && is_integer(r->ty)) {
-        n->lhs = l;
-        n->rhs = scale(r, l->ty);
-        n->ty = l->ty;
-        return n;
-    }
-    if (op == T_MINUS && is_ptr(l->ty) && is_ptr(r->ty)) {
-        n->lhs = l;
-        n->rhs = r;
-        n->ty = ty_long;
-        if (l->ty->base->size > 1) {
-            d = new_node(N_BINOP, line);
-            d->op = T_SLASH;
-            d->lhs = n;
-            d->rhs = num(l->ty->base->size);
-            d->ty = ty_long;
-            return d;
-        }
-        return n;
-    }
-    n->lhs = l;
-    n->rhs = r;
-    if (is_fp(l->ty) || is_fp(r->ty)) {
-        struct type *ft;
+	l = decay(l);
+	r = decay(r);
+	n = new_node(N_BINOP, line);
+	n->op = op;
+	if (op == T_PLUS && is_integer(l->ty) && is_ptr(r->ty)) {
+		t = l;
+		l = r;
+		r = t;
+	}
+	if ((op == T_PLUS || op == T_MINUS) && is_ptr(l->ty)
+		&& is_integer(r->ty)) {
+		n->lhs = l;
+		n->rhs = scale(r, l->ty);
+		n->ty = l->ty;
+		return n;
+	}
+	if (op == T_MINUS && is_ptr(l->ty) && is_ptr(r->ty)) {
+		n->lhs = l;
+		n->rhs = r;
+		n->ty = ty_long;
+		if (l->ty->base->size > 1) {
+			d = new_node(N_BINOP, line);
+			d->op = T_SLASH;
+			d->lhs = n;
+			d->rhs = num(l->ty->base->size);
+			d->ty = ty_long;
+			return d;
+		}
+		return n;
+	}
+	n->lhs = l;
+	n->rhs = r;
+	if (is_fp(l->ty) || is_fp(r->ty)) {
+		struct type *ft;
 
-        if (!is_scalar(l->ty) || !is_scalar(r->ty)
-            || is_ptr(l->ty) || is_ptr(r->ty))
-            die_at(line, "invalid operands to floating-point operator");
-        ft = is_fp(l->ty) && is_fp(r->ty) ? common_type(l->ty, r->ty)
-            : is_fp(l->ty) ? l->ty : r->ty;
-        n->lhs = conv(l, ft);
-        n->rhs = conv(r, ft);
-        n->ival = 0;
-        if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
-            || op == T_EQ || op == T_NE) {
-            n->ty = ty_int;
-            return n;
-        }
-        if (op != T_PLUS && op != T_MINUS && op != T_STAR && op != T_SLASH)
-            die_at(line, "invalid operands to floating-point operator");
-        n->ty = ft;
-        return n;
-    }
-    if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
-        || op == T_EQ || op == T_NE) {
-        if (!is_scalar(l->ty) || !is_scalar(r->ty))
-            die_at(line, "invalid operands to comparison");
-        n->ty = ty_int;
-        n->ival = (is_integer(l->ty) && is_integer(r->ty))
-            ? common_type(l->ty, r->ty)->is_unsigned : 1;
-        return n;
-    }
-    if (!is_integer(l->ty) || !is_integer(r->ty))
-        die_at(line, "invalid operands to binary operator");
-    n->ty = common_type(l->ty, r->ty);
-    n->ival = n->ty->is_unsigned;
-    if (gen_opt() >= 2 && l->kind == N_NUM && r->kind == N_NUM
-        && !n->ty->is_unsigned && (n->ty->size == 4 || n->ty->size == 8)
-        && (op == T_PLUS || op == T_MINUS || op == T_STAR || op == T_AMP
-            || op == T_PIPE || op == T_CARET)) {
-        n->ival = const_eval(n);
-        if (n->ty->size == 4)
-            n->ival = (long)(int)n->ival;
-        n->kind = N_NUM;
-        n->lhs = NULL;
-        n->rhs = NULL;
-    }
-    return n;
+		if (!is_scalar(l->ty) || !is_scalar(r->ty)
+			|| is_ptr(l->ty) || is_ptr(r->ty))
+			die_at(line, "invalid operands to floating-point operator");
+		ft = is_fp(l->ty) && is_fp(r->ty) ? common_type(l->ty, r->ty)
+			: is_fp(l->ty) ? l->ty : r->ty;
+		n->lhs = conv(l, ft);
+		n->rhs = conv(r, ft);
+		n->ival = 0;
+		if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
+			|| op == T_EQ || op == T_NE) {
+			n->ty = ty_int;
+			return n;
+		}
+		if (op != T_PLUS && op != T_MINUS && op != T_STAR && op != T_SLASH)
+			die_at(line, "invalid operands to floating-point operator");
+		n->ty = ft;
+		return n;
+	}
+	if (op == T_LT || op == T_GT || op == T_LE || op == T_GE
+		|| op == T_EQ || op == T_NE) {
+		if (!is_scalar(l->ty) || !is_scalar(r->ty))
+			die_at(line, "invalid operands to comparison");
+		n->ty = ty_int;
+		n->ival = (is_integer(l->ty) && is_integer(r->ty))
+			? common_type(l->ty, r->ty)->is_unsigned : 1;
+		return n;
+	}
+	if (!is_integer(l->ty) || !is_integer(r->ty))
+		die_at(line, "invalid operands to binary operator");
+	n->ty = common_type(l->ty, r->ty);
+	n->ival = n->ty->is_unsigned;
+	if (gen_opt() >= 2 && l->kind == N_NUM && r->kind == N_NUM
+		&& !n->ty->is_unsigned && (n->ty->size == 4 || n->ty->size == 8)
+		&& (op == T_PLUS || op == T_MINUS || op == T_STAR || op == T_AMP
+			|| op == T_PIPE || op == T_CARET)) {
+		n->ival = const_eval(n);
+		if (n->ty->size == 4)
+			n->ival = (long)(int)n->ival;
+		n->kind = N_NUM;
+		n->lhs = NULL;
+		n->rhs = NULL;
+	}
+	return n;
 }
 
 static int nstmp;
@@ -1775,16 +1941,6 @@ static struct node *add_string(struct token *t)
 	return s;
 }
 
-static struct node *str_ref(struct node *s, int line)
-{
-	struct node *e;
-
-	e = new_node(N_STR, line);
-	e->name = s->name;
-	e->ty = s->ty;
-	return e;
-}
-
 static void add_global_node(struct node *n)
 {
 	if (gl_tail)
@@ -1801,211 +1957,215 @@ static struct node *init_tail;
 
 static void init_add(struct node *e, int off)
 {
-    e->next = NULL;
-    e->offset = off;
-    if (init_tail)
-        init_tail->next = e;
-    else
-        init_head = e;
-    init_tail = e;
+	e->next = NULL;
+	e->offset = off;
+	if (init_tail)
+		init_tail->next = e;
+	else
+		init_head = e;
+	init_tail = e;
 }
 
 static int sym_addr(struct node *e, struct node **base, long *off);
 
 static int lv_addr(struct node *n, struct node **base, long *off)
 {
-    switch (n->kind) {
-    case N_GVAR:
-    case N_STR:
-        *base = n;
-        *off = 0;
-        return 1;
-    case N_MEMBER:
-        if (n->ival || !lv_addr(n->lhs, base, off))
-            return 0;
-        *off += n->offset;
-        return 1;
-    case N_DEREF:
-        return sym_addr(n->lhs, base, off);
-    default:
-        return 0;
-    }
+	switch (n->kind) {
+	case N_GVAR:
+	case N_STR:
+		*base = n;
+		*off = 0;
+		return 1;
+	case N_MEMBER:
+		if (n->ival || !lv_addr(n->lhs, base, off))
+			return 0;
+		*off += n->offset;
+		return 1;
+	case N_DEREF:
+		return sym_addr(n->lhs, base, off);
+	default:
+		return 0;
+	}
 }
 
 static int sym_addr(struct node *e, struct node **base, long *off)
 {
-    long d;
+	long d;
 
-    switch (e->kind) {
-    case N_FUNCADDR:
-        *base = e;
-        *off = 0;
-        return 1;
-    case N_ADDR:
-        return lv_addr(e->lhs, base, off);
-    case N_CAST:
-        return e->lhs && e->ty->size == tg->word
-            && sym_addr(decay(e->lhs), base, off);
-    case N_BINOP:
-        if ((e->op != T_PLUS && e->op != T_MINUS)
-            || !sym_addr(e->lhs, base, off))
-            return 0;
-        d = const_eval(e->rhs);
-        *off += e->op == T_PLUS ? d : -d;
-        return 1;
-    default:
-        return 0;
-    }
+	switch (e->kind) {
+	case N_FUNCADDR:
+		*base = e;
+		*off = 0;
+		return 1;
+	case N_ADDR:
+		return lv_addr(e->lhs, base, off);
+	case N_CAST:
+		return e->lhs && e->ty->size == tg->word
+			&& sym_addr(decay(e->lhs), base, off);
+	case N_BINOP:
+		if ((e->op != T_PLUS && e->op != T_MINUS)
+			|| !sym_addr(e->lhs, base, off))
+			return 0;
+		d = const_eval(e->rhs);
+		*off += e->op == T_PLUS ? d : -d;
+		return 1;
+	default:
+		return 0;
+	}
 }
 
 static struct node *sym_ref(struct node *b, long off, int line)
 {
-    struct node *e;
-    char *nm;
+	struct node *e;
+	char *nm;
 
-    e = new_node(N_STR, line);
-    if (off) {
-        nm = xalloc(strlen(b->name) + 24);
-        sprintf(nm, "%s%+ld", b->name, off);
-    } else {
-        nm = b->name;
-    }
-    e->name = nm;
-    e->ty = b->ty;
-    return e;
+	e = new_node(N_STR, line);
+	if (off) {
+		nm = xalloc(strlen(b->name) + 24);
+		sprintf(nm, "%s%+ld", b->name, off);
+	} else {
+		nm = b->name;
+	}
+	e->name = nm;
+	e->ty = b->ty;
+	return e;
 }
 
 static void global_var(char *name, struct type *ty, int storage, int line)
 {
-    struct node *g;
-    struct sym *old;
-    struct sym *sy;
-    long count;
-    int galign;
-    int gtls;
+	struct node *g;
+	struct sym *old;
+	struct sym *sy;
+	long count;
+	int galign;
+	int gtls;
+	char *gsec;
 
-    galign = g_decl_align;
-    gtls = g_decl_tls;
-    g_decl_align = 0;
-    g_decl_tls = 0;
-    old = NULL;
-    for (sy = syms; sy != scope_start; sy = sy->next)
-        if (strcmp(sy->name, name) == 0) {
-            old = sy;
-            break;
-        }
-    if (old && old->kind != S_GLOBAL)
-        die_at(line, "redefinition of '%s'", name);
-    if (old) {
-        if (ty->kind == TY_ARRAY && ty->len >= 0 && old->ty->kind == TY_ARRAY
-            && old->ty->len < 0)
-            old->ty = ty;
-        if (storage & 4)
-            return;
-        if (cur->kind != T_ASSIGN && old->gnode)
-            return;
-        if (cur->kind == T_ASSIGN && old->has_init)
-            die_at(line, "redefinition of '%s'", name);
-    }
-    if (storage & 4) {
-        sy = add_sym(name, S_GLOBAL, line, 0, ty);
-        sy->is_extern = 1;
-        sy->is_tls = gtls;
-        return;
-    }
-    g = new_node(N_DECL, line);
-    g->name = name;
-    g->label = (storage & 2) != 0;
-    g->offset = galign;
-    g->ival = gtls;
-    if (accept(T_ASSIGN)) {
-        g->op = 1;
-        if (!old) {
-            old = add_sym(name, S_GLOBAL, line, 0, ty);
-            old->is_extern = 0;
-        }
-        if (storage & 2)
-            old->is_static = 1;
-        init_head = NULL;
-        init_tail = NULL;
-        count = init_global(ty, 0, line);
-        if (ty->kind == TY_ARRAY && ty->len < 0)
-            ty = array_of(ty->base, count);
-        g->init = init_head;
-    } else if (ty->kind == TY_ARRAY && ty->len < 0) {
-        die_at(line, "array size missing");
-    }
-    g->ty = ty;
-    if (old && old->gnode) {
-        old->gnode->op = g->op;
-        old->gnode->init = g->init;
-        old->gnode->ty = ty;
-        old->ty = ty;
-        old->has_init = g->op;
-        return;
-    }
-    if (!old)
-        old = add_sym(name, S_GLOBAL, line, 0, ty);
-    old->ty = ty;
-    old->is_extern = 0;
-    old->is_tls = gtls;
-    if (storage & 2)
-        old->is_static = 1;
-    old->has_init = g->op;
-    old->gnode = g;
-    add_global_node(g);
+	galign = g_decl_align;
+	gtls = g_decl_tls;
+	gsec = g_decl_section;
+	g_decl_align = 0;
+	g_decl_tls = 0;
+	g_decl_section = NULL;
+	old = NULL;
+	for (sy = syms; sy != scope_start; sy = sy->next)
+		if (strcmp(sy->name, name) == 0) {
+			old = sy;
+			break;
+		}
+	if (old && old->kind != S_GLOBAL)
+		die_at(line, "redefinition of '%s'", name);
+	if (old) {
+		if (ty->kind == TY_ARRAY && ty->len >= 0 && old->ty->kind == TY_ARRAY
+			&& old->ty->len < 0)
+			old->ty = ty;
+		if (storage & 4)
+			return;
+		if (cur->kind != T_ASSIGN && old->gnode)
+			return;
+		if (cur->kind == T_ASSIGN && old->has_init)
+			die_at(line, "redefinition of '%s'", name);
+	}
+	if (storage & 4) {
+		sy = add_sym(name, S_GLOBAL, line, 0, ty);
+		sy->is_extern = 1;
+		sy->is_tls = gtls;
+		return;
+	}
+	g = new_node(N_DECL, line);
+	g->name = name;
+	g->label = (storage & 2) != 0;
+	g->offset = galign;
+	g->ival = gtls;
+	g->section = gsec;
+	if (accept(T_ASSIGN)) {
+		g->op = 1;
+		if (!old) {
+			old = add_sym(name, S_GLOBAL, line, 0, ty);
+			old->is_extern = 0;
+		}
+		if (storage & 2)
+			old->is_static = 1;
+		init_head = NULL;
+		init_tail = NULL;
+		count = init_global(ty, 0, line);
+		if (ty->kind == TY_ARRAY && ty->len < 0)
+			ty = array_of(ty->base, count);
+		g->init = init_head;
+	} else if (ty->kind == TY_ARRAY && ty->len < 0) {
+		die_at(line, "array size missing");
+	}
+	g->ty = ty;
+	if (old && old->gnode) {
+		old->gnode->op = g->op;
+		old->gnode->init = g->init;
+		old->gnode->ty = ty;
+		old->ty = ty;
+		old->has_init = g->op;
+		return;
+	}
+	if (!old)
+		old = add_sym(name, S_GLOBAL, line, 0, ty);
+	old->ty = ty;
+	old->is_extern = 0;
+	old->is_tls = gtls;
+	if (storage & 2)
+		old->is_static = 1;
+	old->has_init = g->op;
+	old->gnode = g;
+	add_global_node(g);
 }
 
 static struct node *member_lvalue(struct node *base, struct member *m,
                   int line)
 {
-    struct node *n;
+	struct node *n;
 
-    n = new_node(N_MEMBER, line);
-    n->lhs = base;
-    n->offset = m->offset;
-    n->ty = m->ty;
-    return n;
+	n = new_node(N_MEMBER, line);
+	n->lhs = base;
+	n->offset = m->offset;
+	n->ty = m->ty;
+	return n;
 }
 
 static struct node *indirect_call(struct node *callee, int line)
 {
-    struct node *n;
-    struct node *a;
-    struct node head;
-    struct node *t;
-    long count;
+	struct node *n;
+	struct node *a;
+	struct node head;
+	struct node *t;
+	long count;
 
-    if (callee->ty->kind == TY_FUNC && callee->kind == N_DEREF)
-        callee = callee->lhs;
-    callee = decay(callee);
-    if (!is_ptr(callee->ty) || callee->ty->base->kind != TY_FUNC)
-        die_at(line, "called object is not a function");
-    advance();
-    n = new_node(N_CALL, line);
-    n->lhs = callee;
-    n->ty = callee->ty->base->base;
-    head.next = NULL;
-    t = &head;
-    count = 0;
-    if (cur->kind != T_RPAREN) {
-        for (;;) {
-            a = decay(assign());
-            if (a->ty->kind == TY_STRUCT)
-                a = struct_arg(a, a->line);
-            t->next = a;
-            t = a;
-            count++;
-            if (!accept(T_COMMA))
-                break;
-        }
-    }
-    expect(T_RPAREN, "')'");
-    n->body = conv_args(head.next, callee->ty->base);
-    n->ival = count;
-    if (n->ty->kind == TY_STRUCT)
-        return wrap_struct_call(n, n->ty, line);
-    return n;
+	if (callee->ty->kind == TY_FUNC && callee->kind == N_DEREF)
+		callee = callee->lhs;
+	callee = decay(callee);
+	if (!is_ptr(callee->ty) || callee->ty->base->kind != TY_FUNC)
+		die_at(line, "called object is not a function");
+	advance();
+	n = new_node(N_CALL, line);
+	n->lhs = callee;
+	n->ty = callee->ty->base->base;
+	head.next = NULL;
+	t = &head;
+	count = 0;
+	if (cur->kind != T_RPAREN) {
+		for (;;) {
+			a = decay(assign());
+			if (a->ty->kind == TY_STRUCT)
+				a = struct_arg(a, a->line);
+			t->next = a;
+			t = a;
+			count++;
+			if (!accept(T_COMMA))
+				break;
+		}
+	}
+	expect(T_RPAREN, "')'");
+	n->body = conv_args(head.next, callee->ty->base);
+	n->ival = count;
+	if (n->ty->kind == TY_STRUCT)
+		return wrap_struct_call(n, n->ty, line);
+	return n;
 }
 
 static int is_builtin(const char *name)
@@ -2170,111 +2330,238 @@ static struct node *generic_sel(void)
 	return result;
 }
 
+#ifdef NIRCC_GCC_COMPAT
+static struct node *asm_text_expr(const char *text, int line)
+{
+	struct node *n;
+	struct node *b;
+	struct asmx *x;
+
+	x = xalloc(sizeof *x);
+	x->tmpl = xstrdup(text);
+	x->len = (int)strlen(text);
+	x->basic = 1;
+	b = new_node(N_BLOCK, line);
+	b->body = new_node(N_ASM, line);
+	b->body->asmx = x;
+	n = new_node(N_STMTEXPR, line);
+	n->body = b;
+	n->ty = ty_void;
+	return n;
+}
+
+static struct node *builtin_gnu(void)
+{
+	static const char *libc[] = {
+		"memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp",
+		"strncmp", "strcpy", "abs", "fabs", NULL
+	};
+	struct node *n;
+	struct node *e;
+	struct type *t;
+	struct type *u;
+	struct member *m;
+	char *name;
+	long off;
+	int line;
+	int ok;
+	int i;
+
+	name = cur->text + 10;
+	line = cur->line;
+	for (i = 0; libc[i]; i++)
+		if (strcmp(name, libc[i]) == 0) {
+			if (!find_func(name))
+				add_func(name, i < 4 ? ty_long : i == 4 ? ty_ulong :
+					 i == 9 ? ty_double : ty_int, -1);
+			cur->text = name;
+			return NULL;
+		}
+	if (strcmp(name, "expect") == 0) {
+		advance();
+		advance();
+		e = decay(assign());
+		expect(T_COMMA, "','");
+		assign();
+		expect(T_RPAREN, "')'");
+		return e;
+	}
+	if (strcmp(name, "unreachable") == 0 || strcmp(name, "trap") == 0) {
+		advance();
+		expect(T_LPAREN, "'('");
+		expect(T_RPAREN, "')'");
+		return asm_text_expr(name[0] == 't' ? "\tud2" : "\tud2", line);
+	}
+	if (strcmp(name, "constant_p") == 0) {
+		advance();
+		advance();
+		e = assign();
+		expect(T_RPAREN, "')'");
+		const_try(e, &ok);
+		return num(ok);
+	}
+	if (strcmp(name, "types_compatible_p") == 0) {
+		advance();
+		advance();
+		t = type_name();
+		expect(T_COMMA, "','");
+		u = type_name();
+		expect(T_RPAREN, "')'");
+		return num(type_compat(type_unqual(t), type_unqual(u)));
+	}
+	if (strcmp(name, "offsetof") == 0) {
+		advance();
+		advance();
+		t = type_name();
+		off = 0;
+		while (accept(T_COMMA) || accept(T_DOT)) {
+			if (cur->kind != T_IDENT || t->kind != TY_STRUCT)
+				die_at(line, "bad offsetof");
+			for (m = t->members; m && (!m->name
+			     || strcmp(m->name, cur->text) != 0); m = m->next)
+				;
+			if (!m)
+				die_at(line, "no member '%s'", cur->text);
+			off += m->offset;
+			t = m->ty;
+			advance();
+		}
+		expect(T_RPAREN, "')'");
+		n = num(off);
+		n->ty = ty_ulong;
+		return n;
+	}
+	return NULL;
+}
+#endif
+
 static struct node *primary(void)
 {
 	struct sym *f;
-    struct node *n;
-    struct sym *s;
+	struct node *n;
+	struct sym *s;
 
-    if (cur->kind == T_KW_GENERIC)
-        return generic_sel();
-    if (cur->kind == T_NUM) {
-        n = num_lit(cur);
-        advance();
-        return n;
-    }
-    if (cur->kind == T_FNUM) {
-        if (tg->bits != 64)
-            die_at(cur->line, "floating point needs -m64");
-        n = fp_lit(cur);
-        advance();
-        return n;
-    }
-    if (cur->kind == T_STR) {
-        n = add_string(cur);
-        advance();
-        return n;
-    }
-    if (cur->kind == T_LPAREN) {
-        advance();
-        n = expr();
-        expect(T_RPAREN, "')'");
-        return n;
-    }
-    if (cur->kind == T_IDENT) {
-        if (cur[1].kind == T_LPAREN && is_builtin(cur->text))
-            return builtin_va();
-        s = lookup(cur->text);
-        if (!s && cur_fn && (strcmp(cur->text, "__func__") == 0 || strcmp(cur->text, "__FUNCTION__") == 0 || strcmp(cur->text, "__PRETTY_FUNCTION__") == 0)) {
-            struct token ft[2];
-            struct token *save;
+	if (cur->kind == T_KW_GENERIC)
+		return generic_sel();
+	if (cur->kind == T_NUM) {
+		n = num_lit(cur);
+		advance();
+		return n;
+	}
+	if (cur->kind == T_FNUM) {
+		if (tg->bits != 64)
+			die_at(cur->line, "floating point needs -m64");
+		n = fp_lit(cur);
+		advance();
+		return n;
+	}
+	if (cur->kind == T_STR) {
+		n = add_string(cur);
+		advance();
+		return n;
+	}
+#ifdef NIRCC_GCC_COMPAT
+	if (cur->kind == T_LPAREN && cur[1].kind == T_LBRACE) {
+		struct node *last;
 
-            ft[0].kind = T_STR;
-            ft[0].text = cur_fn;
-            ft[0].len = (int)strlen(cur_fn);
-            ft[0].line = cur->line;
-            ft[1].kind = T_EOF;
-            save = cur;
-            n = add_string(ft);
-            cur = save;
-            advance();
-            return n;
-        }
-        if (cur[1].kind == T_LPAREN && (!s || s->kind == S_FUNC))
-            return call();
-        if (!s && (f = find_func(cur->text))) {
-            note_ref(f);
-            n = new_node(N_FUNCADDR, cur->line);
-            n->name = f->name;
-            n->ty = ptr_to(func_of(f->ty));
-            n->is_extern = !f->is_static && f->is_extern;
-            advance();
-            return n;
-        }
-        if (!s)
-            die_at(cur->line, "undeclared identifier '%s'",
+		advance();
+		n = new_node(N_STMTEXPR, cur->line);
+		n->body = block();
+		expect(T_RPAREN, "')'");
+		n->ty = ty_void;
+		for (last = n->body->body; last && last->next; last = last->next)
+			;
+		if (last && last->kind == N_EXPR_STMT)
+			n->ty = decay(last->lhs)->ty;
+		return n;
+	}
+#endif
+	if (cur->kind == T_LPAREN) {
+		advance();
+		n = expr();
+		expect(T_RPAREN, "')'");
+		return n;
+	}
+	if (cur->kind == T_IDENT) {
+		if (cur[1].kind == T_LPAREN && is_builtin(cur->text))
+			return builtin_va();
+#ifdef NIRCC_GCC_COMPAT
+		if (cur[1].kind == T_LPAREN && strncmp(cur->text, "__builtin_", 10) == 0
+		    && (n = builtin_gnu()) != NULL)
+			return n;
+#endif
+		s = lookup(cur->text);
+		if (!s && cur_fn && (strcmp(cur->text, "__func__") == 0 || strcmp(cur->text, "__FUNCTION__") == 0 || strcmp(cur->text, "__PRETTY_FUNCTION__") == 0)) {
+			struct token ft[2];
+			struct token *save;
+
+			ft[0].kind = T_STR;
+			ft[0].text = cur_fn;
+			ft[0].len = (int)strlen(cur_fn);
+			ft[0].line = cur->line;
+			ft[1].kind = T_EOF;
+			save = cur;
+			n = add_string(ft);
+			cur = save;
+			advance();
+			return n;
+		}
+		if (cur[1].kind == T_LPAREN && (!s || s->kind == S_FUNC))
+			return call();
+		if (!s && (f = find_func(cur->text))) {
+			note_ref(f);
+			n = new_node(N_FUNCADDR, cur->line);
+			n->name = f->name;
+			n->ty = ptr_to(func_of(f->ty));
+			n->is_extern = !f->is_static && f->is_extern;
+			advance();
+			return n;
+		}
+		if (!s)
+			die_at(cur->line, "undeclared identifier '%s'",
                    cur->text);
-        if (s->kind == S_FUNC) {
-            note_ref(find_func(s->name));
-            n = new_node(N_FUNCADDR, cur->line);
-            n->name = s->name;
-            n->ty = ptr_to(func_of(s->ty));
-            n->is_extern = !s->is_static && s->is_extern;
-            advance();
-            return n;
-        }
-        if (s->kind == S_ENUM) {
-            n = num(s->ival);
-            advance();
-            return n;
-        }
-        if (s->kind != S_LOCAL && s->kind != S_GLOBAL)
-            die_at(cur->line, "'%s' is not a variable", cur->text);
-        if (s->kind == S_LOCAL && s->is_vla) {
-            n = new_node(N_DEREF, cur->line);
-            n->lhs = slot_node(s->offset, ptr_to(s->ty->base), cur->line);
-            n->ty = s->ty;
-            advance();
-            return n;
-        }
-        n = new_node(s->kind == S_LOCAL ? N_VAR : N_GVAR, cur->line);
-        n->name = s->label ? s->label : s->name;
-        n->offset = s->offset;
-        n->ty = s->ty;
-        if (s->kind == S_GLOBAL)
-            n->ival = s->is_tls;
-        if (s->kind == S_GLOBAL)
-            /* under -fPIC, a non-static global may be copy-relocated by
+		if (s->kind == S_FUNC) {
+			note_ref(find_func(s->name));
+			n = new_node(N_FUNCADDR, cur->line);
+			n->name = s->name;
+			n->ty = ptr_to(func_of(s->ty));
+			n->is_extern = !s->is_static && s->is_extern;
+			advance();
+			return n;
+		}
+		if (s->kind == S_ENUM) {
+			n = num(s->ival);
+			advance();
+			return n;
+		}
+		if (s->kind != S_LOCAL && s->kind != S_GLOBAL)
+			die_at(cur->line, "'%s' is not a variable", cur->text);
+		if (s->kind == S_LOCAL && s->is_vla) {
+			n = new_node(N_DEREF, cur->line);
+			n->lhs = slot_node(s->offset, ptr_to(s->ty->base), cur->line);
+			n->ty = s->ty;
+			advance();
+			return n;
+		}
+		n = new_node(s->kind == S_LOCAL ? N_VAR : N_GVAR, cur->line);
+		n->regname = s->regname;
+		n->name = s->label ? s->label : s->name;
+		n->offset = s->offset;
+		n->ty = s->ty;
+		if (s->kind == S_GLOBAL)
+			n->ival = s->is_tls;
+		if (s->kind == S_GLOBAL)
+			/* under -fPIC, a non-static global may be copy-relocated by
              * the executable that loads this .so, so even code in the
              * same file that defines it must go through the GOT to see
              * the executable's copy rather than its own; only file-local
              * (static) data can be addressed directly */
-            n->is_extern = !s->is_static;
-        advance();
-        return n;
-    }
-    die_at(cur->line, "expected expression (at token kind %d '%s', after '%s')", (int)cur->kind, cur->text ? cur->text : "", cur > tok_base && cur[-1].text ? cur[-1].text : "");
-    return NULL;
+			n->is_extern = !s->is_static;
+		advance();
+		return n;
+	}
+	die_at(cur->line, "expected expression (at token kind %d '%s', after '%s')", (int)cur->kind, cur->text ? cur->text : "", cur > tok_base && cur[-1].text ? cur[-1].text : "");
+	return NULL;
 }
 
 static struct node *mk_binop(int op, struct node *l, struct node *r, int line);
@@ -2337,6 +2624,8 @@ static struct node *mk_opassign(int op, struct node *lhs, struct node *rhs,
 		die_at(line, "read-modify-write on _Atomic objects is not supported (__STDC_NO_ATOMICS__)");
 	struct node *n;
 
+	if (lhs->ty->is_atomic)
+		die_at(line, "read-modify-write on _Atomic objects is not supported");
 	if (lhs->kind == N_MEMBER && lhs->ival)
 		return bf_assign(lhs, mk_binop(op, lhs, rhs, line), line);
 	if (!is_lvalue(lhs) || !is_scalar(lhs->ty))
@@ -3362,6 +3651,7 @@ static struct node *local_decl(void)
 	if (accept(T_SEMI))
 		return blk;
 	for (;;) {
+		last_asm = NULL;
 		ty = declarator(base, &name);
 		if (!name)
 			die_at(line, "expected variable name");
@@ -3426,6 +3716,8 @@ static struct node *local_decl(void)
 			die_at(line, "array size missing for '%s'", name);
 		s = add_sym(name, S_LOCAL, line,
 			    ty->len < 0 ? 0 : alloc_local_al(ty, declal), ty);
+		s->regname = last_asm;
+		last_asm = NULL;
 		if (accept(T_ASSIGN)) {
 			if (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT) {
 				n = local_init(s, line);
@@ -3459,6 +3751,204 @@ static struct node *local_decl(void)
 	return blk;
 }
 
+#ifdef NIRCC_GCC_COMPAT
+static char *str_concat(int *len)
+{
+	struct token *k;
+	char *buf;
+	size_t n;
+
+	n = 0;
+	for (k = cur; k->kind == T_STR; k++)
+		n += (size_t)k->len;
+	buf = xalloc(n + 1);
+	n = 0;
+	while (cur->kind == T_STR) {
+		memcpy(buf + n, cur->text, (size_t)cur->len);
+		n += (size_t)cur->len;
+		advance();
+	}
+	*len = (int)n;
+	return buf;
+}
+
+static int asm_regno(const char *s)
+{
+	static const char *names[] = {
+		"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9",
+		"r10", "r11", "r12", "r13", "r14", "r15"
+	};
+	int i;
+
+	if (*s == '%')
+		s++;
+	for (i = 0; i < 14; i++)
+		if (strcmp(s, names[i]) == 0)
+			return i;
+	return -1;
+}
+
+static void asm_constraint(struct asmop *o, int line)
+{
+	const char *c;
+	struct node *e;
+	long v;
+	int ok;
+	int r;
+	int m;
+	int i;
+
+	r = 0;
+	m = 0;
+	i = 0;
+	o->match = -1;
+	o->fixed = -1;
+	for (c = o->cons; *c; c++) {
+		switch (*c) {
+		case '=': o->out = 1; break;
+		case '+': o->out = 1; o->rw = 1; break;
+		case '&': case '%': case '*': case '#': case ',': break;
+		case 'r': case 'q': case 'Q': case 'R': case 'l': r = 1; break;
+		case 'g': r = 1; m = 1; i = 1; break;
+		case 'm': case 'o': case 'V': m = 1; break;
+		case 'i': case 'n': case 's': case 'e': case 'Z':
+		case 'I': case 'J': case 'K': case 'L': case 'M': case 'N':
+			i = 1;
+			break;
+		case 'a': o->fixed = 0; break;
+		case 'b': o->fixed = 1; break;
+		case 'c': o->fixed = 2; break;
+		case 'd': o->fixed = 3; break;
+		case 'S': o->fixed = 4; break;
+		case 'D': o->fixed = 5; break;
+		default:
+			if (*c >= '0' && *c <= '9') {
+				o->match = *c - '0';
+				break;
+			}
+			die_at(line, "unsupported asm constraint '%c'", *c);
+		}
+	}
+	e = o->expr;
+	if (r && e->regname) {
+		o->fixed = asm_regno(e->regname);
+		if (o->fixed < 0)
+			die_at(line, "unsupported register '%s'", e->regname);
+	}
+	if (o->out && !is_lvalue(e))
+		die_at(line, "asm output is not an lvalue");
+	if (is_fp(e->ty))
+		die_at(line, "floating point asm operands are not supported");
+	if (o->match >= 0) {
+		o->kind = AC_REG;
+	} else if (o->fixed >= 0) {
+		o->kind = AC_FIXED;
+	} else if (!o->out && i && (v = const_try(e, &ok), ok)) {
+		o->kind = AC_IMM;
+		o->imm = v;
+	} else if (!o->out && i && e->kind == N_ADDR && e->lhs->kind == N_GVAR
+		   && !e->lhs->ival) {
+		o->kind = AC_IMM;
+		o->sym = e->lhs->name;
+	} else if (!o->out && i && e->kind == N_FUNCADDR) {
+		o->kind = AC_IMM;
+		o->sym = e->name;
+	} else if (r) {
+		o->kind = AC_REG;
+	} else if (m) {
+		o->kind = AC_MEM;
+	} else {
+		die_at(line, "impossible asm constraint '%s'", o->cons);
+	}
+	if (o->kind != AC_MEM && e->ty->kind == TY_STRUCT)
+		die_at(line, "struct asm operand needs a memory constraint");
+	if (o->kind != AC_MEM)
+		o->size = e->ty->size;
+	if (o->kind != AC_MEM && !o->out)
+		o->expr = decay(e);
+}
+
+static struct asmop *asm_operand(int out, int line)
+{
+	struct asmop *o;
+	int len;
+
+	o = xalloc(sizeof *o);
+	if (accept(T_LBRACKET)) {
+		if (cur->kind != T_IDENT)
+			die_at(line, "expected asm operand name");
+		o->name = cur->text;
+		advance();
+		expect(T_RBRACKET, "']'");
+	}
+	if (cur->kind != T_STR)
+		die_at(line, "expected asm constraint string");
+	o->cons = str_concat(&len);
+	expect(T_LPAREN, "'('");
+	o->expr = expr();
+	expect(T_RPAREN, "')'");
+	o->out = out;
+	asm_constraint(o, line);
+	return o;
+}
+
+static struct node *asm_stmt(void)
+{
+	struct node *n;
+	struct asmx *x;
+	struct asmop *o;
+	struct asmop *tail;
+	int line;
+	int sec;
+	int len;
+
+	line = cur->line;
+	advance();
+	while (cur->kind == T_KW_CONST || cur->kind == T_KW_INLINE)
+		advance();
+	if (cur->kind == T_KW_GOTO)
+		die_at(line, "asm goto is not supported");
+	expect(T_LPAREN, "'('");
+	if (cur->kind != T_STR)
+		die_at(line, "asm template must be a string");
+	x = xalloc(sizeof *x);
+	x->tmpl = str_concat(&x->len);
+	tail = NULL;
+	sec = 0;
+	while (accept(T_COLON)) {
+		sec++;
+		if (sec > 3)
+			die_at(line, "asm goto is not supported");
+		if (cur->kind == T_COLON || cur->kind == T_RPAREN)
+			continue;
+		for (;;) {
+			if (sec == 3) {
+				x->clob = realloc(x->clob,
+					(size_t)(x->nclob + 1) * sizeof *x->clob);
+				if (!x->clob)
+					die("out of memory");
+				x->clob[x->nclob++] = str_concat(&len);
+			} else {
+				o = asm_operand(sec == 1, line);
+				if (tail)
+					tail->next = o;
+				else
+					x->ops = o;
+				tail = o;
+				x->nops++;
+			}
+			if (!accept(T_COMMA))
+				break;
+		}
+	}
+	x->basic = sec == 0;
+	expect(T_RPAREN, "')'");
+	n = new_node(N_ASM, line);
+	n->asmx = x;
+	return n;
+}
+#endif
+
 static struct node *stmt(void)
 {
 	struct node *n;
@@ -3469,6 +3959,13 @@ static struct node *stmt(void)
 
 	if (cur->kind == T_LBRACE)
 		return block();
+#ifdef NIRCC_GCC_COMPAT
+	if (cur->kind == T_KW_ASM) {
+		n = asm_stmt();
+		expect(T_SEMI, "';'");
+		return n;
+	}
+#endif
 	if (accept(T_SEMI)) {
 		n = new_node(N_BLOCK, cur->line);
 		return n;
@@ -3672,60 +4169,60 @@ static struct node *stmt(void)
 
 static struct param *parse_params(int *nparams, int *variadic)
 {
-    struct param head;
-    struct param *t;
-    struct param *p;
-    struct type *base;
-    struct type *ty;
-    char *name;
-    int storage;
+	struct param head;
+	struct param *t;
+	struct param *p;
+	struct type *base;
+	struct type *ty;
+	char *name;
+	int storage;
 
-    head.next = NULL;
-    t = &head;
-    *nparams = 0;
-    *variadic = 0;
-    in_params++;
-    expect(T_LPAREN, "'('");
-    if (cur->kind == T_RPAREN) {
-        *nparams = -1;
-    } else if (cur->kind == T_KW_VOID && cur[1].kind == T_RPAREN) {
-        advance();
-    } else {
-        for (;;) {
-            if (accept(T_ELLIPSIS)) {
-                *variadic = 1;
-                break;
-            }
-            storage = 0;
-            base = specifiers(&storage);
-            if (!base)
-                die_at(cur->line, "expected parameter type");
-            ty = declarator(base, &name);
-            if (ty->kind == TY_ARRAY)
-                ty = ptr_to(ty->base);
-            else if (ty->kind == TY_FUNC)
-                ty = ptr_to(ty);
-            p = xalloc(sizeof *p);
-            p->name = name;
-            p->ty = ty;
-            t->next = p;
-            t = p;
-            (*nparams)++;
-            if (!accept(T_COMMA))
-                break;
-        }
-    }
-    expect(T_RPAREN, "')'");
-    in_params--;
-    return head.next;
+	head.next = NULL;
+	t = &head;
+	*nparams = 0;
+	*variadic = 0;
+	in_params++;
+	expect(T_LPAREN, "'('");
+	if (cur->kind == T_RPAREN) {
+		*nparams = -1;
+	} else if (cur->kind == T_KW_VOID && cur[1].kind == T_RPAREN) {
+		advance();
+	} else {
+		for (;;) {
+			if (accept(T_ELLIPSIS)) {
+				*variadic = 1;
+				break;
+			}
+			storage = 0;
+			base = specifiers(&storage);
+			if (!base)
+				die_at(cur->line, "expected parameter type");
+			ty = declarator(base, &name);
+			if (ty->kind == TY_ARRAY)
+				ty = ptr_to(ty->base);
+			else if (ty->kind == TY_FUNC)
+				ty = ptr_to(ty);
+			p = xalloc(sizeof *p);
+			p->name = name;
+			p->ty = ty;
+			t->next = p;
+			t = p;
+			(*nparams)++;
+			if (!accept(T_COMMA))
+				break;
+		}
+	}
+	expect(T_RPAREN, "')'");
+	in_params--;
+	return head.next;
 }
 
 static void declare_func(char *name, struct type *ft, int line, int is_static)
 {
-	if (ft->base->kind == TY_ARRAY || ft->base->kind == TY_FUNC)
-		die_at(line, "function cannot return an array or function");
 	struct sym *fs;
 
+	if (ft->base->kind == TY_ARRAY || ft->base->kind == TY_FUNC)
+		die_at(line, "function cannot return an array or function");
 	add_func(name, ft->base, ft->variadic ? -1 : ft->nparams);
 	fs = find_func(name);
 	if (fs && (ft->nparams >= 0 || !fs->fty))
@@ -3904,6 +4401,7 @@ struct node *parse_unit(struct token *toks)
 	int line;
 	int storage;
 	int pal;
+	struct attrs bat;
 
 	cur = toks;
 	tok_base = toks;
@@ -3944,8 +4442,18 @@ struct node *parse_unit(struct token *toks)
 	while (cur->kind != T_EOF) {
 		line = cur->line;
 		storage = 0;
+		memset(&at, 0, sizeof at);
 		if (accept(T_SEMI))
 			continue;
+#ifdef NIRCC_GCC_COMPAT
+		if (cur->kind == T_KW_ASM) {
+			n = asm_stmt();
+			expect(T_SEMI, "';'");
+			tail->next = n;
+			tail = tail->next;
+			continue;
+		}
+#endif
 		if (cur->kind == T_KW_STATIC_ASSERT) {
 			static_assert_decl();
 			continue;
@@ -3956,7 +4464,9 @@ struct node *parse_unit(struct token *toks)
 		pal = g_alignas;
 		if (accept(T_SEMI))
 			continue;
+		bat = at;
 		for (;;) {
+			at = bat;
 			ty = declarator(base, &name);
 			if (!name)
 				die_at(line, "expected identifier");
@@ -3965,16 +4475,25 @@ struct node *parse_unit(struct token *toks)
 			} else if (ty->kind == TY_FUNC) {
 				if (cur->kind == T_LBRACE) {
 					cur_static = (storage & 2) != 0;
+					{
+					struct attrs fa = at;
+
 					n = function(ty, name, line);
-					n->is_extern = (storage & 8) && !(storage & 6);
+					n->is_extern = fa.weak || ((storage & 8) && !(storage & 6));
+					n->attrs = fa.flags;
+					n->section = fa.section;
+					if (fa.flags & (ATTR_USED | ATTR_CTOR | ATTR_DTOR))
+						find_func(name)->used = 1;
+					}
 					tail->next = n;
 					tail = tail->next;
 					break;
 				}
 				declare_func(name, ty, line, (storage & 2) != 0);
 			} else {
-				g_decl_align = pal;
+				g_decl_align = pal > at.align ? pal : at.align;
 				g_decl_tls = (storage & 16) != 0;
+				g_decl_section = at.section;
 				global_var(name, ty, storage, line);
 			}
 			if (!accept(T_COMMA)) {

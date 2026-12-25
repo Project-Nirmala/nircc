@@ -1,0 +1,7 @@
+*.o
+/nircc
+/cc
+/build/
+*.tar.gz
+*.orig
+*.rej

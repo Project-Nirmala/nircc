@@ -118,7 +118,7 @@ static int fold_operand(int i)
 		return 0;
 	for (k = 0; fold_ops[k]; k++)
 		if (eq(i + 1, "\t%s%c %s, %s", fold_ops[k], tg->sfx, tg->di,
-		       tg->ax)) {
+			   tg->ax)) {
 			put(i, "\t%s%c $%s, %s", fold_ops[k], tg->sfx, imm, tg->ax);
 			del(i + 1, 1);
 			return 1;
@@ -172,7 +172,7 @@ static int find_label(const char *name)
 	len = strlen(name);
 	for (k = 0; k < n; k++)
 		if (is_label(k) && strlen(ln[k]) == len + 1
-		    && strncmp(ln[k], name, len) == 0)
+			&& strncmp(ln[k], name, len) == 0)
 			return k;
 	return -1;
 }
@@ -241,7 +241,7 @@ static int skip_jump(int i)
 	if (!a || !b || !has(i + 1, "\tjmp ") || has(i, "\tjmp "))
 		return 0;
 	if (!is_label(i + 2) || strlen(ln[i + 2]) != strlen(a) + 1
-	    || strncmp(ln[i + 2], a, strlen(a)) != 0)
+		|| strncmp(ln[i + 2], a, strlen(a)) != 0)
 		return 0;
 	sscanf(ln[i], "\t%15s", jcc);
 	inv = invert_jcc(jcc);
@@ -301,7 +301,7 @@ static int strength(int i)
 	if (sscanf(ln[i], "\timul%c $%ld, %15s", &sfx, &v, reg) != 3)
 		return 0;
 	if (sfx != tg->sfx || strcmp(reg, tg->ax) != 0 || v < 1
-	    || (v & (v - 1)) != 0)
+		|| (v & (v - 1)) != 0)
 		return 0;
 	if (v == 1) {
 		del(i, 1);
@@ -336,38 +336,38 @@ static int pass(void)
 
 	for (i = 0; i < n; i++) {
 		if (eq(i, "\tpush%c %s", tg->sfx, tg->ax)
-		    && eq(i + 1, "\tpop%c %s", tg->sfx, tg->ax)) {
+			&& eq(i + 1, "\tpop%c %s", tg->sfx, tg->ax)) {
 			del(i, 2);
 			return 1;
 		}
 		if (direct_load(i) || fold_operand(i) || fuse_branch(i))
 			return 1;
 		if (has(i, "\tjmp ") && i + 1 < n
-		    && strncmp(ln[i + 1], ln[i] + 5, strlen(ln[i] + 5)) == 0
-		    && ln[i + 1][strlen(ln[i] + 5)] == ':'
-		    && !ln[i + 1][strlen(ln[i] + 5) + 1]) {
+			&& strncmp(ln[i + 1], ln[i] + 5, strlen(ln[i] + 5)) == 0
+			&& ln[i + 1][strlen(ln[i] + 5)] == ':'
+			&& !ln[i + 1][strlen(ln[i] + 5) + 1]) {
 			del(i, 1);
 			return 1;
 		}
 		if ((has(i, "\tjmp ") || eq(i, "\tret")) && i + 1 < n
-		    && ln[i + 1][0] == '\t') {
+			&& ln[i + 1][0] == '\t') {
 			for (j = i + 1; j < n && ln[j][0] == '\t'; j++)
 				;
 			del(i + 1, j - i - 1);
 			return 1;
 		}
 		if (eq(i, "\tmovslq %%eax, %%rax") && i + 1 < n
-		    && (eq(i + 1, "\tmovslq %%eax, %%rax"))) {
+			&& (eq(i + 1, "\tmovslq %%eax, %%rax"))) {
 			del(i + 1, 1);
 			return 1;
 		}
 		if (tg->bits == 64 && has(i, "\tmovslq ") && ends(i, ", %rax")
-		    && eq(i + 1, "\tmovslq %%eax, %%rax")) {
+			&& eq(i + 1, "\tmovslq %%eax, %%rax")) {
 			del(i + 1, 1);
 			return 1;
 		}
 		if (sscanf(ln[i], "\tmovl %%eax, %127[^\n]", mem) == 1
-		    && mem[0] != '%' && i + 1 < n) {
+			&& mem[0] != '%' && i + 1 < n) {
 			if (tg->bits == 64 && eq(i + 1, "\tmovslq %s, %%rax", mem)) {
 				put(i + 1, "\tmovslq %%eax, %%rax");
 				return 1;
@@ -378,8 +378,8 @@ static int pass(void)
 			}
 		}
 		if (tg->bits == 64
-		    && sscanf(ln[i], "\tmovq %%rax, %127[^\n]", mem) == 1
-		    && mem[0] != '%' && eq(i + 1, "\tmovq %s, %%rax", mem)) {
+			&& sscanf(ln[i], "\tmovq %%rax, %127[^\n]", mem) == 1
+			&& mem[0] != '%' && eq(i + 1, "\tmovq %s, %%rax", mem)) {
 			del(i + 1, 1);
 			return 1;
 		}

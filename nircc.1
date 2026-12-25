@@ -1,0 +1,37 @@
+.TH NIRCC 1 nircc-1
+.SH NAME
+nircc \- small c compiler for project-nirmala
+.SH SYNOPSIS
+.B nircc
+.RB [ \-m32 | \-m64 ]
+.RB [ \-O0 | \-O1 ]
+.RB [ \-I
+.IR dir ]
+.RB [ \-D
+.IR name [= value ]]
+.RB [ \-o
+.IR out.s ]
+.I file.c
+.PP
+.B cc
+.RI [ options ]
+.I file ...
+.SH DESCRIPTION
+.B nircc
+compiles one C file to AT&T assembly.
+.B cc
+is a driver that runs nircc, as and ld.
+.SH GCC COMPATIBILITY
+Built with
+.B make GCC_COMPAT=1
+nircc accepts a subset of the GNU extensions: basic and extended
+.BR asm
+(including file scope), typeof, statement expressions, the attributes
+packed, aligned, section, naked, constructor, destructor, used and weak,
+and the builtins expect, unreachable, trap, constant_p, offsetof,
+types_compatible_p, bswap, clz, ctz, popcount and the mem*/str* family,
+and register variables used as asm operands.
+Not supported: asm goto, asm labels, computed goto, nested functions,
+__int128, vector types, overflow and atomic builtins.
+.SH SEE ALSO
+as(1), ld(1)

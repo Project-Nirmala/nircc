@@ -8,4 +8,5 @@ void free(void *p);
 void exit(int code);
 void abort(void);
 long strtol(const char *s, char **end, int base);
+double strtod(const char *s, char **end);
 #endif

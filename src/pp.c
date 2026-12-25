@@ -342,7 +342,7 @@ static void expand(const char *s, struct sb *out, int depth, int line)
 	struct macro *m;
 	struct sb body;
 	char *args[MAX_PARAMS];
-	int count;
+	int count = 0;
 
 	while (*s) {
 		if (*s == '"' || *s == '\'') {
@@ -586,7 +586,7 @@ static struct evv ev_char(struct ev *e, int wide)
 {
 	unsigned long v;
 	unsigned long acc;
-	int count;
+	int count = 0;
 
 	e->p++;
 	acc = 0;
@@ -871,6 +871,62 @@ static struct evv ev_cond(struct ev *e)
 	return c.v ? evv_make(a.v, u) : evv_make(b.v, u);
 }
 
+static char *find_include(const char *dir, const char *name, int angle, int start,
+			  char **found);
+
+static const char *if_dir;
+
+static const char *has_include(const char *p, struct sb *b, int line)
+{
+	const char *end;
+	char *name;
+	char *found;
+	int angle;
+
+	p = skip_ws(p);
+	if (*p != '(')
+		die_at(line, "expected '(' after __has_include");
+	p = skip_ws(p + 1);
+	angle = *p == '<';
+	if (!angle && *p != '"')
+		die_at(line, "bad __has_include");
+	end = strchr(p + 1, angle ? '>' : '"');
+	if (!end)
+		die_at(line, "bad __has_include");
+	name = xalloc((size_t)(end - p));
+	memcpy(name, p + 1, (size_t)(end - p - 1));
+	sb_add(b, find_include(if_dir, name, angle, -1, &found) ? " 1 " : " 0 ", 3);
+	p = skip_ws(end + 1);
+	if (*p != ')')
+		die_at(line, "expected ')' after __has_include");
+	return p + 1;
+}
+
+static void pack_directive(const char *p, struct sb *out)
+{
+	static int stack[16];
+	static int depth, now;
+	char buf[32];
+
+	p = skip_ws(p);
+	if (*p == '(')
+		p = skip_ws(p + 1);
+	if (strncmp(p, "push", 4) == 0) {
+		if (depth < 16)
+			stack[depth++] = now;
+		p = skip_ws(p + 4);
+		if (*p == ',')
+			now = atoi(skip_ws(p + 1));
+	} else if (strncmp(p, "pop", 3) == 0) {
+		if (depth > 0)
+			now = stack[--depth];
+	} else {
+		now = atoi(p);
+	}
+	sprintf(buf, "#nircc_pack %d", now);
+	sb_add(out, buf, strlen(buf));
+}
+
 static int eval_if(const char *s, int line)
 {
 	struct sb b;
@@ -884,7 +940,9 @@ static int eval_if(const char *s, int line)
 	sb_init(&b);
 	p = skip_ws(s);
 	while (*p) {
-		if (strncmp(p, "defined", 7) == 0 && !isalnum((unsigned char)p[7])
+		if (strncmp(p, "__has_include", 13) == 0 && skip_ws(p + 13)[0] == '(') {
+			p = has_include(p + 13, &b, line);
+		} else if (strncmp(p, "defined", 7) == 0 && !isalnum((unsigned char)p[7])
 		    && p[7] != '_') {
 			p = skip_ws(p + 7);
 			paren = *p == '(';
@@ -954,7 +1012,22 @@ static void define_func(char *name, const char *a, int line)
 	m->value = xstrdup(skip_ws(a + 1));
 }
 
-static char *find_include(const char *dir, const char *name, int angle,
+static int next_include_dir(const char *path)
+{
+	int i, start = 0;
+	size_t len, best = 0;
+
+	for (i = 0; i < ninc; i++) {
+		len = strlen(inc_dirs[i]);
+		if (len > best && !strncmp(path, inc_dirs[i], len) && path[len] == '/') {
+			best = len;
+			start = i + 1;
+		}
+	}
+	return start;
+}
+
+static char *find_include(const char *dir, const char *name, int angle, int start,
 			  char **found)
 {
 	char *path;
@@ -969,7 +1042,7 @@ static char *find_include(const char *dir, const char *name, int angle,
 			return read_file(name);
 		}
 	}
-	for (i = angle ? 0 : -1; i < ninc; i++) {
+	for (i = start >= 0 ? start : angle ? 0 : -1; i < ninc; i++) {
 		if (i < 0)
 			path = xalloc(strlen(dir) + strlen(name) + 2);
 		else
@@ -1076,7 +1149,7 @@ char *preprocess(const char *src, const char *path)
 	const char *p;
 	const char *q;
 	const char *eol;
-	char *incpath;
+	char *incpath = NULL;
 	char *incsrc;
 	char *incout;
 	char *incname;
@@ -1106,11 +1179,8 @@ char *preprocess(const char *src, const char *path)
 		pp_define("__STDC_NO_THREADS__", "1");
 		pp_define("__STDC_HOSTED__", "1");
 		pp_define("__NIRCC__", "1");
+		pp_define("__has_include", "__has_include");
 #ifdef NIRCC_GCC_COMPAT
-		pp_define("__GNUC__", "4");
-		pp_define("__GNUC_MINOR__", "2");
-		pp_define("__GNUC_PATCHLEVEL__", "1");
-		pp_define("__GNUC_STDC_INLINE__", "1");
 		pp_define("__VERSION__", "\"4.2.1 nircc\"");
 #endif
 		pp_define("__linux__", "1");
@@ -1197,13 +1267,13 @@ char *preprocess(const char *src, const char *path)
 					die_at(lineno, "conditionals too deep");
 				top++;
 				active[top] = active[top - 1]
-				    && eval_if(q + 2, lineno);
+				    && (if_dir = dir, eval_if(q + 2, lineno));
 				taken[top] = active[top];
 			} else if (n == 4 && strncmp(q, "elif", 4) == 0) {
 				if (top == 0)
 					die_at(lineno, "#elif without #if");
 				active[top] = active[top - 1] && !taken[top]
-				    && eval_if(q + 4, lineno);
+				    && (if_dir = dir, eval_if(q + 4, lineno));
 				taken[top] = taken[top] || active[top];
 			} else if (n == 4 && strncmp(q, "else", 4) == 0) {
 				if (top == 0)
@@ -1236,9 +1306,11 @@ char *preprocess(const char *src, const char *path)
 
 				a = skip_ws(q + 5);
 				pp_undef(a, ident_len(a));
-			} else if (!skipping && n == 7
-				   && strncmp(q, "include", 7) == 0) {
-				q = skip_ws(q + 7);
+			} else if (!skipping && ((n == 7 && strncmp(q, "include", 7) == 0)
+				   || (n == 12 && strncmp(q, "include_next", 12) == 0))) {
+				int next = n == 12;
+
+				q = skip_ws(q + n);
 				if (*q != '"' && *q != '<') {
 					sb_init(&tmp);
 					expand(q, &tmp, 0, lineno);
@@ -1254,7 +1326,8 @@ char *preprocess(const char *src, const char *path)
 				memcpy(incname, q, n);
 				if (inc_depth >= MAX_INCLUDE)
 					die_at(lineno, "include nested too deep");
-				incsrc = find_include(dir, incname, quote == '>', &incpath);
+				incsrc = find_include(dir, incname, quote == '>',
+						      next ? next_include_dir(path) : -1, &incpath);
 				if (!incsrc)
 					die_at(lineno, "cannot find '%s'", incname);
 				inc_depth++;
@@ -1288,6 +1361,9 @@ char *preprocess(const char *src, const char *path)
 				}
 				line_marker(&out, newline - 1, pp_file);
 				lineno = newline - 1;
+			} else if (!skipping && n == 6 && strncmp(q, "pragma", 6) == 0
+				   && strncmp(skip_ws(q + 6), "pack", 4) == 0) {
+				pack_directive(skip_ws(q + 6) + 4, &out);
 			} else if (!skipping && n == 5
 				   && strncmp(q, "error", 5) == 0) {
 				die_at(lineno, "#error %s", skip_ws(q + 5));

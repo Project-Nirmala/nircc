@@ -37,9 +37,18 @@ C11 status (nircc -std=c11 is the only mode; no -std switch is needed):
 
 GCC compatibility (off by default):
 - make GCC_COMPAT=1 builds nircc and cc with -DNIRCC_GCC_COMPAT.
-- cc then accepts common gcc flags: -std=, -W*, -w, -pedantic, -g, -f*, -m*
-  tuning flags, -pipe, -M* dependency flags, -isystem/-idirafter/-iquote,
-  -x lang, -Wl,a,b, -Xlinker, -pthread, -shared, -static, -nostdlib, -s,
-  -dumpmachine, --version. Compile-only flags are dropped, link flags forwarded.
-- nircc additionally predefines __GNUC__ (4.2.1) and understands -isystem,
-  -idirafter, -iquote, -x, -MF/-MT/-MQ.
+- cc then accepts common gcc flags (-std=, -W*, -f*, -m* tuning, -M*,
+  -isystem, -x, -Wl, ...); compile-only flags are dropped, link flags kept.
+- nircc does not predefine __GNUC__; it understands -isystem, -idirafter,
+  -iquote, -x, -MF/-MT/-MQ.
+- Extensions: asm/__asm__ (basic, extended, file scope; constraints
+  r m i n g a b c d S D, matching digits, = + &, %[name], %k %q %w %b %h %c,
+  register clobbers), typeof, statement expressions ({ ... }),
+  attributes packed aligned section naked constructor destructor used weak,
+  __builtin_expect/unreachable/trap/constant_p/offsetof/
+  types_compatible_p and __builtin_mem*/str*/abs/fabs,
+  __builtin_bswap*/clz*/ctz*/popcount*, register variables in asm operands.
+- Not supported: asm goto, asm labels (renaming is ignored), computed
+  goto, nested functions, __int128, vector types, overflow and atomic
+  builtins.
+- Tests in tests/gnu run only with GCC_COMPAT=1.

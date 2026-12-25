@@ -26,7 +26,7 @@ enum tok_kind {
 	T_KW_FLOAT, T_KW_DOUBLE, T_KW_REGISTER, T_KW_AUTO, T_KW_INLINE,
 	T_KW_RESTRICT, T_KW_ATTRIBUTE, T_KW_EXTENSION, T_KW_ASM, T_FNUM,
 	T_KW_BOOL, T_KW_STATIC_ASSERT, T_KW_ALIGNAS, T_KW_ALIGNOF, T_KW_GENERIC,
-	T_KW_ATOMIC, T_KW_THREAD_LOCAL, T_KW_NORETURN
+	T_KW_ATOMIC, T_KW_THREAD_LOCAL, T_KW_NORETURN, T_KW_TYPEOF
 };
 
 #define NUM_UNSIGNED 1
@@ -100,10 +100,47 @@ enum node_kind {
 	N_DEREF, N_MEMBER, N_CAST, N_CALL,
 	N_RETURN, N_EXPR_STMT, N_DECL, N_BLOCK, N_IF, N_WHILE, N_DO, N_FOR,
 	N_BREAK, N_CONTINUE, N_SWITCH, N_CASE, N_GOTO, N_LABEL, N_FUNC, N_FUNCADDR,
-	N_VASTART, N_VAARG, N_VLA
+	N_VASTART, N_VAARG, N_VLA, N_ASM, N_STMTEXPR, N_BUILTIN
+};
+
+#define ATTR_NAKED 1
+#define ATTR_CTOR 2
+#define ATTR_DTOR 4
+#define ATTR_USED 8
+
+#define AC_REG 0
+#define AC_MEM 1
+#define AC_IMM 2
+#define AC_FIXED 3
+
+struct asmop {
+	char *name;
+	char *cons;
+	struct node *expr;
+	int out;
+	int rw;
+	int kind;
+	int match;
+	int fixed;
+	int reg;
+	int size;
+	long imm;
+	char *sym;
+	struct asmop *next;
+};
+
+struct asmx {
+	char *tmpl;
+	int len;
+	int basic;
+	struct asmop *ops;
+	int nops;
+	char **clob;
+	int nclob;
 };
 
 struct node {
+	char *regname;
 	enum node_kind kind;
 	int op;
 	long ival;
@@ -122,6 +159,9 @@ struct node {
 	struct node *cnext;
 	int line;
 	int is_extern;
+	int attrs;
+	char *section;
+	struct asmx *asmx;
 };
 
 struct target {
@@ -187,6 +227,7 @@ int func_is_dead(const char *name);
 void gen_set_opt(int level);
 int gen_opt(void);
 void gen_set_pic(int v);
+void gen_set_nosse(int v);
 int gen_pic(void);
 void peep_run(char **lines, int count, FILE *out, int opt);
 

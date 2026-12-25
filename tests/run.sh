@@ -13,6 +13,12 @@ for f in tests/*.c; do
 	n=${f#tests/}
 	names="$names ${n%.c}"
 done
+if [ "${GCC_COMPAT:-0}" = 1 ]; then
+	for f in tests/gnu/*.c; do
+		n=${f#tests/}
+		names="$names ${n%.c}"
+	done
+fi
 
 want_exit() {
 	w=$(cat "tests/$1.exit" 2>/dev/null)
